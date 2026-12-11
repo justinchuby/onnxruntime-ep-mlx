@@ -252,6 +252,21 @@ pub struct NodeDesc {
 }
 
 impl NodeDesc {
+    /// Shapes that can be computed from ready integers without a device eval.
+    pub(crate) fn host_shape_arithmetic(&self) -> bool {
+        matches!(self.domain.as_str(), "" | "ai.onnx")
+            && matches!(
+                self.op_type.as_str(),
+                "Gather" | "Concat" | "Add" | "Sub" | "Mul"
+            )
+            && self.inputs.iter().any(|input| input.shape_const)
+            && self.inputs.iter().all(|input| {
+                input.shape_const || input.constant || input.source == Src::Initializer
+            })
+            && matches!(self.outputs.as_slice(), [output]
+                if output.otype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64)
+    }
+
     /// Values actually consumed at runtime, including private fusion metadata.
     /// Certified grouped packed kernels cannot fall back to decoded weights.
     /// Other products retain ordinary inputs because their dense fallback is legal.
@@ -1344,6 +1359,10 @@ impl<'a> TranslationContext<'a> {
                     );
             }
             if small {
+                if self.try_ready_shape_arithmetic(node)? {
+                    self.mark_fast("host_shape_arithmetic");
+                    return Ok(());
+                }
                 let result = self.with_shape_stream(|ctx| handler(ctx, node));
                 if result.is_ok() {
                     self.mark_fast("mlx_cpu_shape");
@@ -1352,6 +1371,65 @@ impl<'a> TranslationContext<'a> {
             }
         }
         handler(self, node)
+    }
+
+    fn try_ready_shape_arithmetic(&mut self, node: &NodeDesc) -> Result<bool, MlxError> {
+        if !node.host_shape_arithmetic() {
+            return Ok(false);
+        }
+        let mut inputs = Vec::with_capacity(node.inputs.len());
+        for input in &node.inputs {
+            let raw = self.resolve(input)?;
+            let Some(values) = self.ready_ints(raw) else {
+                return Ok(false);
+            };
+            inputs.push((self.shape_of(raw), values));
+        }
+        let axis = node.ints.get("axis").copied().unwrap_or(0);
+        let (shape, result) = match (node.op_type.as_str(), inputs.as_slice()) {
+            ("Gather", [(source_shape, source), (indices_shape, indices)])
+                if source_shape.len() == 1 && matches!(axis, 0 | -1) =>
+            {
+                let width = i64::from(source_shape[0]);
+                let result = indices
+                    .iter()
+                    .map(|&i| {
+                        let i = if i < 0 { i + width } else { i };
+                        usize::try_from(i).ok().and_then(|i| source.get(i)).copied()
+                    })
+                    .collect::<Option<Vec<_>>>();
+                let Some(result) = result else {
+                    return Ok(false);
+                };
+                (indices_shape.clone(), result)
+            }
+            ("Concat", _)
+                if matches!(axis, 0 | -1) && inputs.iter().all(|(shape, _)| shape.len() == 1) =>
+            {
+                let result: Vec<_> = inputs
+                    .iter()
+                    .flat_map(|(_, values)| values.iter().copied())
+                    .collect();
+                let Ok(count) = i32::try_from(result.len()) else {
+                    return Ok(false);
+                };
+                (vec![count], result)
+            }
+            (op @ ("Add" | "Sub" | "Mul"), [(lhs, a), (rhs, b)])
+                if lhs.is_empty() && rhs.is_empty() =>
+            {
+                let value = match op {
+                    "Add" => a[0].wrapping_add(b[0]),
+                    "Sub" => a[0].wrapping_sub(b[0]),
+                    _ => a[0].wrapping_mul(b[0]),
+                };
+                (vec![], vec![value])
+            }
+            _ => return Ok(false),
+        };
+        let out = self.from_host_i64(&result, &shape);
+        self.bind(&node.outputs[0], out);
+        Ok(true)
     }
 
     /// Declare that the current node took its **fused MLX kernel** fast path (green/normal).
@@ -3024,19 +3102,27 @@ impl<'a> TranslationContext<'a> {
         self.read_ints_array(a)
     }
 
+    fn ready_ints(&self, a: mlxsys::mlx_array) -> Option<Vec<i64>> {
+        unsafe extern "C" {
+            fn onnxruntime_mlx_available_int64(a: mlxsys::mlx_array) -> *const i64;
+        }
+        let n = self.size_of(a);
+        if n == 0 {
+            return Some(Vec::new());
+        }
+        // The native query never waits for data. The owning array keeps the
+        // returned storage alive through the copy into Rust.
+        let ready = unsafe { onnxruntime_mlx_available_int64(a) };
+        (!ready.is_null()).then(|| unsafe { std::slice::from_raw_parts(ready, n) }.to_vec())
+    }
+
     fn read_ints_array(&mut self, a: mlxsys::mlx_array) -> Result<Vec<i64>, MlxError> {
         let n = self.size_of(a);
         if n == 0 {
             return Ok(Vec::new());
         }
-        unsafe extern "C" {
-            fn onnxruntime_mlx_available_int64(a: mlxsys::mlx_array) -> *const i64;
-        }
-        // The native query never waits. For an evaluated contiguous INT64
-        // array, the existing retained storage can be read directly.
-        let ready = unsafe { onnxruntime_mlx_available_int64(a) };
-        if !ready.is_null() {
-            return Ok(unsafe { std::slice::from_raw_parts(ready, n) }.to_vec());
+        if let Some(values) = self.ready_ints(a) {
+            return Ok(values);
         }
         let a = self.astype(a, mlxsys::mlx_dtype__MLX_INT64)?;
         let a = self.contiguous_eval_const(a)?;
@@ -4091,6 +4177,36 @@ mod tests {
         second.init.as_mut().unwrap().data = data.as_ptr().cast();
         second.init.as_mut().unwrap().owned = Some(data);
         assert_ne!(first.cache_key(), second.cache_key());
+    }
+
+    #[test]
+    fn ready_shape_gather_keeps_negative_indices_and_rejects_live_data() {
+        let stream = mlx::Stream::new_default_gpu();
+        let mut plan = Plan::new(vec![]);
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        let mut gather = node("Gather", &["shape", "indices"], "result");
+        gather.inputs[0].shape_const = true;
+        gather.inputs[1].shape_const = true;
+        gather.outputs[0].otype =
+            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+        let shape = ctx.from_host_i64(&[2, 5, 9], &[3]);
+        let indices = ctx.from_host_i64(&[-1, 0], &[2]);
+        ctx.env.insert("shape".into(), shape);
+        ctx.env.insert("indices".into(), indices);
+
+        assert!(ctx.try_ready_shape_arithmetic(&gather).unwrap());
+        assert_eq!(
+            ctx.ready_ints(ctx.env_get("result").unwrap()).unwrap(),
+            [9, 2]
+        );
+        gather.inputs[1].shape_const = false;
+        assert!(!ctx.try_ready_shape_arithmetic(&gather).unwrap());
     }
 
     #[test]

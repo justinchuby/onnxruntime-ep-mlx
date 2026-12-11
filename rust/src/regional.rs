@@ -305,6 +305,12 @@ fn numeric_attribute_admission(node: &NodeDesc) -> Result<(), &'static str> {
 // Vec payloads, and nested bodies can contain arbitrarily large literals.
 // They remain eager boundaries; genuine InitData owners use Arc instead.
 fn structurally_eligible(node: &NodeDesc, gpu_lazy: bool) -> bool {
+    // Capturing these nodes would require evaluating MLX to use their
+    // results as shape parameters at the next region boundary.
+    if node.host_shape_arithmetic() {
+        return false;
+    }
+
     node.subgraphs.is_empty()
         && node.tensors.is_empty()
         && (!opaque_inputs(node) || packed_capture_candidate(node))
