@@ -610,6 +610,7 @@ pub struct Plan {
     pub general: CompiledSubgraph,
     /// Cold internal array schedule; never an ORT boundary or a second executor.
     pub(crate) regional: Option<crate::regional::Schedule>,
+    pub(crate) clamped_scatter_bounds: HashMap<usize, [TensorRef; 2]>,
 }
 
 impl Plan {
@@ -872,6 +873,7 @@ impl Plan {
                 })
         });
         let narrow_kv_inputs = narrow_shared_kv_inputs(&nodes);
+        let clamped_scatter_bounds = clamped_scatter_bounds(&nodes);
         Plan {
             nodes,
             cache: HashMap::new(),
@@ -891,8 +893,53 @@ impl Plan {
             prefill: CompiledSubgraph::new(CompiledConfig::prefill()),
             general: CompiledSubgraph::new(CompiledConfig::general()),
             regional: None,
+            clamped_scatter_bounds,
         }
     }
+}
+
+// Recognize Min(Max(indices, lower), upper) over host scalar bounds.
+// The eager Scatter still checks their actual values against the destination
+// axis, but need not synchronize to read the array of clamped GPU indices.
+fn clamped_scatter_bounds(nodes: &[NodeDesc]) -> HashMap<usize, [TensorRef; 2]> {
+    let producers: HashMap<_, _> = nodes
+        .iter()
+        .flat_map(|node| {
+            node.outputs
+                .iter()
+                .map(move |out| (out.name.as_str(), node))
+        })
+        .collect();
+    let bound = |input: &TensorRef, op: &str| {
+        if input.source != Src::Intermediate {
+            return None;
+        }
+        let node = producers.get(input.name.as_str()).copied()?;
+        if !node.domain.is_empty() || node.op_type != op {
+            return None;
+        }
+        let [left, right] = node.inputs.as_slice() else {
+            return None;
+        };
+        if matches!(right.source, Src::Initializer | Src::CtxInput) {
+            Some((left.clone(), right.clone()))
+        } else if matches!(left.source, Src::Initializer | Src::CtxInput) {
+            Some((right.clone(), left.clone()))
+        } else {
+            None
+        }
+    };
+    nodes
+        .iter()
+        .filter_map(|node| {
+            if !node.domain.is_empty() || node.op_type != "ScatterElements" {
+                return None;
+            }
+            let (lower_clamp, upper) = bound(node.inputs.get(1)?, "Min")?;
+            let (_, lower) = bound(&lower_clamp, "Max")?;
+            Some((node.node_id, [lower, upper]))
+        })
+        .collect()
 }
 
 pub(crate) fn initializer_array(
@@ -2849,6 +2896,17 @@ impl<'a> TranslationContext<'a> {
         Ok(r)
     }
 
+    pub(crate) fn scatter_has_nonnegative_clamp(&self, node_id: usize, width: i32) -> bool {
+        let Some([lower, upper]) = self.plan.clamped_scatter_bounds.get(&node_id) else {
+            return false;
+        };
+        let (Ok(lower), Ok(upper)) = (self.read_ints(lower), self.read_ints(upper)) else {
+            return false;
+        };
+        matches!((lower.as_slice(), upper.as_slice()),
+            ([lower], [upper]) if *lower >= 0 && lower <= upper && *upper < i64::from(width))
+    }
+
     /// Read an int64 vector honoring the ref's SOURCE. Constant initializers / subgraph boundary
     /// inputs are read from host bytes (cheap). A dynamic intermediate is materialized by a mid-graph
     /// eval — permitted inside a general trace ONLY when the ref is `shape_const` (no tracer
@@ -3929,6 +3987,27 @@ mod tests {
         second.init.as_mut().unwrap().data = data.as_ptr().cast();
         second.init.as_mut().unwrap().owned = Some(data);
         assert_ne!(first.cache_key(), second.cache_key());
+    }
+
+    #[test]
+    fn scatter_bound_proof_requires_two_host_clamps() {
+        let mut lower = node("Max", &["indices", "low"], "lowered");
+        let mut upper = node("Min", &["high", "lowered"], "bounded");
+        let mut scatter = node(
+            "ScatterElements",
+            &["target", "bounded", "updates"],
+            "result",
+        );
+        scatter.node_id = 384;
+        lower.inputs[1] = ctx_input("low", 2);
+        lower.inputs[1].constant = true;
+        upper.inputs[0] = ctx_input("high", 3);
+        upper.inputs[0].constant = true;
+        let proof = clamped_scatter_bounds(&[lower.clone(), upper.clone(), scatter.clone()]);
+        let bounds = proof.get(&384).unwrap();
+        assert_eq!(bounds.each_ref().map(|value| value.ctx_index), [2, 3]);
+        upper.inputs[0] = input("high");
+        assert!(clamped_scatter_bounds(&[lower, upper, scatter]).is_empty());
     }
 
     fn input(name: &str) -> TensorRef {

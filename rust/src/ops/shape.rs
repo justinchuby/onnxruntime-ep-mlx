@@ -461,7 +461,12 @@ fn scatter_elements_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(),
     {
         return Err("ScatterElements add requires FLOAT/FLOAT16/BFLOAT16 or INT64 data; select a supported type or another execution provider".into());
     }
-    if reduction == "add" || reduction == "mean" {
+    let nonnegative_clamp = (reduction == "add" || reduction == "mean")
+        && ctx.scatter_has_nonnegative_clamp(n.node_id, shape[axis as usize]);
+    if nonnegative_clamp {
+        ctx.mark_fast("mlx_scatter_host_clamp");
+    }
+    if (reduction == "add" || reduction == "mean") && !nonnegative_clamp {
         // Validate original INT64 values before normalize_indices narrows to
         // INT32. The eager compile policy repeats this check on every Run.
         let values = ctx.read_ints_eval(&n.inputs[1])?;
@@ -509,7 +514,11 @@ fn scatter_elements_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(),
     } else {
         data
     };
-    let idx = normalize_indices(ctx, indices, shape[axis as usize])?;
+    let idx = if nonnegative_clamp {
+        ctx.astype(indices, mlx::mlx_dtype__MLX_INT32)?
+    } else {
+        normalize_indices(ctx, indices, shape[axis as usize])?
+    };
     let result = if reduction == "add" {
         if dtype == mlx::mlx_dtype__MLX_INT64 {
             scatter_i64_add(ctx, source, idx, updates, axis)?
