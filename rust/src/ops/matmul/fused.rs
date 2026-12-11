@@ -47,6 +47,10 @@ impl Routing {
         }
     }
 
+    pub(crate) fn has_proven_device_indices(&self) -> bool {
+        matches!(self.values, RoutingValues::ProvenDevice { .. })
+    }
+
     pub(crate) fn device_proven(&self) -> bool {
         matches!(self.values, RoutingValues::ProvenDevice { rows_per_expert_bound }
             if (1..=SMALL_GROUP_ROWS).contains(&rows_per_expert_bound))

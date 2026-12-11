@@ -327,15 +327,17 @@ struct DeviceRouteProof {
 }
 impl DeviceRouteProof {
     fn decode_rows(&self, shape: &[i32], experts: i32) -> Option<i32> {
+        self.bounded_rows(shape, experts, fused::SMALL_GROUP_ROWS)
+    }
+
+    fn bounded_rows(&self, shape: &[i32], experts: i32, maximum: i32) -> Option<i32> {
         let rows = self
             .proof
             .rows_per_index(shape, usize::try_from(experts).ok()?)
             .ok()?
             .get();
         let rows = i32::try_from(rows).ok()?;
-        (1..=fused::SMALL_GROUP_ROWS)
-            .contains(&rows)
-            .then_some(rows)
+        (1..=maximum).contains(&rows).then_some(rows)
     }
 }
 fn device_route_proof(input: &TensorRef, routing: &RoutingGraph) -> Option<DeviceRouteProof> {
@@ -1040,7 +1042,7 @@ impl FusedWeight {
             return Ok(Some(result));
         }
         if let Some(routes) = routing
-            && (m == 1 || routes.device_proven())
+            && (m == 1 || routes.has_proven_device_indices())
             && let Some(route_count) = m
                 .checked_mul(routes.selections)
                 .filter(|&count| count <= 65535)
@@ -1375,10 +1377,23 @@ fn product(
     } else {
         None
     };
+    // Indexed Q4_K GEMV consumes certified GPU routes directly. Bound its
+    // prefill rows so large prompts retain the per-expert tiled path.
+    let indexed_prefill = grouped
+        && m <= 256
+        && dtype == mlx::mlx_dtype__MLX_FLOAT32
+        && pattern.format == PackedFormat::Q4K
+        && k % 256 == 0
+        && pattern.grouped_rows_are_packed(k, n, trans_b);
     let device_route = if grouped && pattern.k_contiguous(k, n, trans_b) && gpu::is_gpu(ctx)? {
         if let Some(proof) = &pattern.device_routes {
             let scores = ctx.resolve(&proof.scores)?;
-            proof.decode_rows(&ctx.shape_of(scores), pattern.shape[0])
+            let shape = ctx.shape_of(scores);
+            if indexed_prefill {
+                proof.bounded_rows(&shape, pattern.shape[0], 32)
+            } else {
+                proof.decode_rows(&shape, pattern.shape[0])
+            }
         } else {
             None
         }
@@ -1402,7 +1417,9 @@ fn product(
             bias.map(|b| wide(&ctx.shape_of(b))).as_deref(),
             None,
         )?;
-        if fused::device_decode_geometry(m, shape[1], n, true) {
+        if fused::device_decode_geometry(m, shape[1], n, true)
+            && (!indexed_prefill || m.checked_mul(shape[1]).is_some_and(|rows| rows <= 65535))
+        {
             Some(Routing::proven_device(
                 ctx.contiguous(indices)?,
                 shape[1],
@@ -2666,7 +2683,11 @@ mod certification_tests {
             let (rows, experts, selections) = if groups == 1 {
                 (1, vec![0], 1)
             } else {
-                (2, vec![1, 0, 0, 1], 2)
+                (
+                    32,
+                    (0..64).map(|slot| (slot + slot / 2 + 1) % 2).collect(),
+                    2,
+                )
             };
             let input: Vec<f32> = (0..rows * k).map(|i| (i % 17 - 8) as f32 / 8.0).collect();
             let x = ctx.keep(Array::from_data(input.as_ptr().cast(), &[rows, k], dtype));
@@ -2681,7 +2702,7 @@ mod certification_tests {
                     &[rows, selections],
                     mlx::mlx_dtype__MLX_INT32,
                 ));
-                Routing::proven_device(indices, selections, 2)
+                Routing::proven_device(indices, selections, rows)
             });
             let mut decode = node("DequantizePacked", &["packed"], "decoded");
             decode.strings.insert(
