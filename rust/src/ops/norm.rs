@@ -285,6 +285,36 @@ fn standard_norm_op(
         ctx.bind(&n.outputs[0], r);
         return Ok(());
     }
+    if !centered
+        && axis == rank as i32 - 1
+        && stash == 1
+        && n.outputs.len() == 1
+        && ctx.size_of(x) != 0
+        && input_dtype == mlx::mlx_dtype__MLX_FLOAT32
+        && ctx.dtype_of(scale) == input_dtype
+        && crate::engine::mlx_dtype_from_onnx(n.outputs[0].otype) == input_dtype
+    {
+        // MLX's affine input is a vector. Use it directly for weights with
+        // only leading singleton dimensions, or apply the broadcast scale
+        // after the fused reduction when separate rows have separate weights.
+        let vector_weight = ctx.size_of(scale) == vector_shape[0] as usize
+            && ctx.shape_of(scale).last() == vector_shape.last();
+        let weight = if vector_weight {
+            ctx.reshape(scale, &vector_shape)?
+        } else {
+            empty_array()
+        };
+        let normalized =
+            ctx.emit(|res, stream| unsafe { mlx::mlx_fast_rms_norm(res, x, weight, eps, stream) })?;
+        let result = if vector_weight {
+            normalized
+        } else {
+            mul(ctx, normalized, scale)?
+        };
+        ctx.mark_fast("mlx_fast_rms_norm");
+        ctx.bind(&n.outputs[0], result);
+        return Ok(());
+    }
     let stash_dtype = crate::engine::mlx_dtype_from_onnx(stash as ort::ONNXTensorElementDataType);
     let compute = ctx.astype(x, stash_dtype)?;
     let axes: Vec<i32> = (axis..rank as i32).collect();
@@ -1684,6 +1714,29 @@ pub fn register_norm(registry: &mut OpRegistry) {
 mod schema_contract_tests {
     use super::*;
     use crate::ops::test_helpers::*;
+
+    #[test]
+    fn rms_normalization_broadcast_affine_on_metal() {
+        let stream = Stream::new_default_gpu();
+        let mut plan = Plan::new(vec![]);
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        bind_float(&mut ctx, "x", &[1, 2, 2], &[1., 1., 2., 2.]);
+        let mut rms = node("RMSNormalization", &["x", "scale"], 29);
+        rms.floats.insert("epsilon".into(), 0.);
+        bind_float(&mut ctx, "scale", &[1, 2], &[2., 3.]);
+        rms_norm_op(&mut ctx, &rms).unwrap();
+        assert_output(&mut ctx, "y", &[1, 2, 2], &[2., 3., 2., 3.]);
+
+        bind_float(&mut ctx, "scale", &[2, 2], &[2., 3., 4., 5.]);
+        rms_norm_op(&mut ctx, &rms).unwrap();
+        assert_output(&mut ctx, "y", &[1, 2, 2], &[2., 3., 4., 5.]);
+    }
 
     #[test]
     fn mean_variance_normalization29_centered_variance() {
