@@ -1082,9 +1082,11 @@ impl FusedWeight {
             {
                 return ctx.reshape(y, shape).map(Some);
             }
-            // Dense tiled prefill lost to native GEMM in A/B measurements. Retain
-            // the original GPU path until an equally accurate fused route wins.
-            return Ok(None);
+            // Narrow outputs do not fill a Metal tile. For wider projections,
+            // decode only the working tile to avoid materializing the weight.
+            if n < 32 {
+                return Ok(None);
+            }
         }
         let one = ctx.scalar_f32(1.0);
         let zero = ctx.scalar_i32(0);
