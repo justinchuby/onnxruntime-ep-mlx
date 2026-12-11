@@ -3334,24 +3334,28 @@ impl<'a> TranslationContext<'a> {
         output: &OutRef,
         slot: &TensorRef,
         width: i64,
-    ) {
+    ) -> Result<(), MlxError> {
         if !self.host_shape_ops_enabled()
             || crate::device::enabled()
             || !output.external
             || input.source != Src::CtxInput
             || !matches!(slot.source, Src::CtxInput | Src::Initializer)
         {
-            return;
+            return Ok(());
         }
         let Ok(indices) = self.read_ints(slot) else {
-            return;
+            return Ok(());
         };
-        if let [row] = indices.as_slice()
-            && *row >= -width
-            && *row < width
-        {
+        if let [row] = indices.as_slice() {
+            if !(-width..width).contains(row) {
+                return Err(format!(
+                    "ScatterElements: index {row} outside [-{width}, {}] for output '{}'",
+                    width - 1, output.name
+                ));
+            }
             self.record_kv_present(&output.name, row.rem_euclid(width), 1, input.ctx_index, 0);
         }
+        Ok(())
     }
 
     /// Register a shared-buffer KV `present` output for delta copy-out. `offset`/`count` are the new

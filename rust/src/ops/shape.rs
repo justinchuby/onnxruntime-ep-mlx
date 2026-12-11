@@ -477,6 +477,14 @@ fn scatter_elements_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(),
                     ));
                 }
             }
+            if reduction == "none" && rank == 4 && axis == 2 {
+                ctx.record_shared_scatter_row(
+                    &n.inputs[0],
+                    &n.outputs[0],
+                    slot_ref,
+                    i64::from(width),
+                )?;
+            }
             let inner = gathernd_extent_product(&shape[axis as usize + 1..])?;
             let input = ctx.contiguous(data)?;
             let updates = ctx.contiguous(updates)?;
@@ -498,14 +506,6 @@ fn scatter_elements_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(),
                 ctx,
                 &[("source", input), ("updates", updates), ("slot", slot)],
             )?;
-            if reduction == "none" && rank == 4 && axis == 2 {
-                ctx.record_shared_scatter_row(
-                    &n.inputs[0],
-                    &n.outputs[0],
-                    slot_ref,
-                    i64::from(width),
-                );
-            }
             ctx.mark_fast("mlx_scatter_single_slot");
             ctx.bind(&n.outputs[0], output);
             return Ok(());
