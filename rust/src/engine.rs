@@ -3013,6 +3013,11 @@ impl<'a> TranslationContext<'a> {
             );
         }
         let a = self.resolve(r)?;
+        let _readback = crate::trace::tracer().phase(if r.shape_const {
+            "shape_readback"
+        } else {
+            "data_readback"
+        });
         if r.shape_const && self.host_shape_ops_enabled() && self.size_of(a) <= 64 {
             return self.with_shape_stream(|ctx| ctx.read_ints_array(a));
         }
@@ -3020,12 +3025,21 @@ impl<'a> TranslationContext<'a> {
     }
 
     fn read_ints_array(&mut self, a: mlxsys::mlx_array) -> Result<Vec<i64>, MlxError> {
-        let a = self.astype(a, mlxsys::mlx_dtype__MLX_INT64)?;
-        let a = self.contiguous_eval_const(a)?;
         let n = self.size_of(a);
         if n == 0 {
             return Ok(Vec::new());
         }
+        unsafe extern "C" {
+            fn onnxruntime_mlx_available_int64(a: mlxsys::mlx_array) -> *const i64;
+        }
+        // The native query never waits. For an evaluated contiguous INT64
+        // array, the existing retained storage can be read directly.
+        let ready = unsafe { onnxruntime_mlx_available_int64(a) };
+        if !ready.is_null() {
+            return Ok(unsafe { std::slice::from_raw_parts(ready, n) }.to_vec());
+        }
+        let a = self.astype(a, mlxsys::mlx_dtype__MLX_INT64)?;
+        let a = self.contiguous_eval_const(a)?;
         let p = unsafe { mlxsys::mlx_array_data_int64(a) };
         if p.is_null() {
             return Ok(Vec::new());
@@ -4077,6 +4091,23 @@ mod tests {
         second.init.as_mut().unwrap().data = data.as_ptr().cast();
         second.init.as_mut().unwrap().owned = Some(data);
         assert_ne!(first.cache_key(), second.cache_key());
+    }
+
+    #[test]
+    fn integer_readback_keeps_logical_order_for_strided_views() {
+        let stream = mlx::Stream::new_default_gpu();
+        let mut plan = Plan::new(vec![]);
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        let input = ctx.from_host_i64(&[1, 2, 3, 4], &[2, 2]);
+        assert_eq!(ctx.read_ints_array(input).unwrap(), [1, 2, 3, 4]);
+        let view = ctx.transpose(input, &[1, 0]).unwrap();
+        assert_eq!(ctx.read_ints_array(view).unwrap(), [1, 3, 2, 4]);
     }
 
     #[test]

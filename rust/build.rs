@@ -156,11 +156,13 @@ fn main() {
     // EP-local MLX C++ primitives (src/*.cpp). They link against the same libmlx.
     println!("cargo:rerun-if-changed=src/exact_qgemv.cpp");
     println!("cargo:rerun-if-changed=src/decode_attention.cpp");
+    println!("cargo:rerun-if-changed=src/array_read.cpp");
     cc::Build::new()
         .cpp(true)
         .std("c++20")
         .file("src/exact_qgemv.cpp")
         .file("src/decode_attention.cpp")
+        .file("src/array_read.cpp")
         .include(format!("{mlx}/include"))
         .include(format!("{mlxc}/include"))
         .warnings(false)
