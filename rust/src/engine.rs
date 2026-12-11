@@ -612,6 +612,7 @@ pub struct Plan {
     pub(crate) regional: Option<crate::regional::Schedule>,
     pub(crate) clamped_scatter_bounds: HashMap<usize, [TensorRef; 2]>,
     widened_gemm_weights: HashMap<usize, TensorRef>,
+    pub(crate) binary_scatter_counts: HashSet<usize>,
 }
 
 impl Plan {
@@ -875,6 +876,7 @@ impl Plan {
         });
         let narrow_kv_inputs = narrow_shared_kv_inputs(&nodes);
         let clamped_scatter_bounds = clamped_scatter_bounds(&nodes);
+        let binary_scatter_counts = binary_scatter_counts(&nodes);
         let widened_gemm_weights = widened_gemm_weights(&nodes);
         Plan {
             nodes,
@@ -897,6 +899,7 @@ impl Plan {
             regional: None,
             clamped_scatter_bounds,
             widened_gemm_weights,
+            binary_scatter_counts,
         }
     }
 }
@@ -970,6 +973,53 @@ fn clamped_scatter_bounds(nodes: &[NodeDesc]) -> HashMap<usize, [TensorRef; 2]> 
             let (lower_clamp, upper) = bound(node.inputs.get(1)?, "Min")?;
             let (_, lower) = bound(&lower_clamp, "Max")?;
             Some((node.node_id, [lower, upper]))
+        })
+        .collect()
+}
+
+// A zero INT64 base and updates cast from BOOL only count contributors.
+fn binary_scatter_counts(nodes: &[NodeDesc]) -> HashSet<usize> {
+    let producers: HashMap<_, _> = nodes
+        .iter()
+        .flat_map(|node| {
+            node.outputs
+                .iter()
+                .map(move |out| (out.name.as_str(), (node, out)))
+        })
+        .collect();
+    let producer = |input: &TensorRef| {
+        if input.source != Src::Intermediate {
+            return None;
+        }
+        producers.get(input.name.as_str()).copied()
+    };
+    let int64 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+    let boolean = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL;
+    nodes
+        .iter()
+        .filter_map(|node| {
+            if !node.domain.is_empty()
+                || node.op_type != "ScatterElements"
+                || node.strings.get("reduction").map(String::as_str) != Some("add")
+            {
+                return None;
+            }
+            let (base, _) = producer(node.inputs.first()?)?;
+            let (cast, output) = producer(node.inputs.get(2)?)?;
+            if !base.domain.is_empty()
+                || base.op_type != "ConstantOfShape"
+                || !cast.domain.is_empty()
+                || cast.op_type != "Cast"
+                || output.otype != int64
+            {
+                return None;
+            }
+            let value = base.tensors.get("value")?;
+            let (_, updates) = producer(cast.inputs.first()?)?;
+            (value.dtype == int64
+                && value.single_element_bytes() == Some(&[0; 8])
+                && updates.otype == boolean)
+                .then_some(node.node_id)
         })
         .collect()
 }
@@ -2932,6 +2982,10 @@ impl<'a> TranslationContext<'a> {
         self.plan.widened_gemm_weights.get(&node_id).cloned()
     }
 
+    pub(crate) fn scatter_counts_bools(&self, node_id: usize) -> bool {
+        self.plan.binary_scatter_counts.contains(&node_id)
+    }
+
     pub(crate) fn scatter_has_nonnegative_clamp(&self, node_id: usize, width: i32) -> bool {
         let Some([lower, upper]) = self.plan.clamped_scatter_bounds.get(&node_id) else {
             return false;
@@ -4023,6 +4077,35 @@ mod tests {
         second.init.as_mut().unwrap().data = data.as_ptr().cast();
         second.init.as_mut().unwrap().owned = Some(data);
         assert_ne!(first.cache_key(), second.cache_key());
+    }
+
+    #[test]
+    fn binary_scatter_requires_zero_base_and_boolean_updates() {
+        let int64 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+        let mut base = node("ConstantOfShape", &["shape"], "data");
+        base.tensors.insert(
+            "value".into(),
+            ConstTensor {
+                data: vec![0; 8],
+                shape: vec![1],
+                dtype: int64,
+                count: 1,
+            },
+        );
+        let mut mask = node("And", &["left", "right"], "mask");
+        mask.outputs[0].otype = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL;
+        let mut cast = node("Cast", &["mask"], "updates");
+        cast.outputs[0].otype = int64;
+        let mut scatter = node("ScatterElements", &["data", "indices", "updates"], "counts");
+        scatter.node_id = 9;
+        scatter.strings.insert("reduction".into(), "add".into());
+        let mut nodes = [base, mask, cast, scatter];
+        assert!(binary_scatter_counts(&nodes).contains(&9));
+        nodes[0].tensors.get_mut("value").unwrap().data[0] = 1;
+        assert!(binary_scatter_counts(&nodes).is_empty());
+        nodes[0].tensors.get_mut("value").unwrap().data[0] = 0;
+        nodes[1].outputs[0].otype = int64;
+        assert!(binary_scatter_counts(&nodes).is_empty());
     }
 
     #[test]

@@ -447,7 +447,8 @@ fn scatter_elements_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(),
         ctx.bind(&n.outputs[0], result);
         return Ok(());
     }
-    if reduction == "add" && dtype == mlx::mlx_dtype__MLX_INT64 {
+    let binary_counts = dtype == mlx::mlx_dtype__MLX_INT64 && ctx.scatter_counts_bools(n.node_id);
+    if reduction == "add" && dtype == mlx::mlx_dtype__MLX_INT64 && !binary_counts {
         check_i64_scatter_axis_updates(i64::from(index_shape[axis as usize]))?;
     }
     if reduction == "add"
@@ -520,7 +521,16 @@ fn scatter_elements_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(),
         normalize_indices(ctx, indices, shape[axis as usize])?
     };
     let result = if reduction == "add" {
-        if dtype == mlx::mlx_dtype__MLX_INT64 {
+        if binary_counts {
+            // Per destination there can be at most index_shape[axis] ones.
+            // MLX tensor extents are i32, so the count fits UINT32 exactly.
+            let counts = ctx.astype(source, mlx::mlx_dtype__MLX_UINT32)?;
+            let updates = ctx.astype(updates, mlx::mlx_dtype__MLX_UINT32)?;
+            let counts = ctx.emit(|res, stream| unsafe {
+                mlx::mlx_scatter_add_axis(res, counts, idx, updates, axis, stream)
+            })?;
+            ctx.astype(counts, dtype)?
+        } else if dtype == mlx::mlx_dtype__MLX_INT64 {
             scatter_i64_add(ctx, source, idx, updates, axis)?
         } else {
             ctx.emit(|res, stream| unsafe {
