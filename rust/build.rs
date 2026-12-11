@@ -87,7 +87,8 @@ fn main() {
             panic!("cannot read scoped MLX allocator header {}: {error}; run scripts/setup_mlx.sh and select its complete prefix", allocator_header.display())
         });
         assert!(
-            allocator_api.contains("class MLX_API ScopedAllocator"),
+            allocator_api.contains("class MLX_API ScopedAllocator")
+                && allocator_api.contains("command_buffer_limits() const"),
             "NXRT_RESOURCE_INCLUDE_DIR requires the patched MLX scoped allocator; run scripts/setup_mlx.sh and use its MLX_PREFIX rather than an unpatched system MLX"
         );
         println!("cargo:rerun-if-changed={}", allocator_header.display());

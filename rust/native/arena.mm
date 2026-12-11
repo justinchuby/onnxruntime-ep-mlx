@@ -46,6 +46,13 @@ class Arena final : public mlx::core::allocator::Allocator {
     @autoreleasepool { idle_.clear(); heap_=nil; funding_=nil; device_=nil; }
   }
   size_t capacity() const { return heap_.size; }
+  std::pair<int, int> command_buffer_limits() const override {
+    // Submit larger batches only with enough admitted workspace for in-flight
+    // Metal temporaries. Small arenas keep MLX's hardware-specific limits.
+    constexpr size_t kBatchBytes = 256 * 1024 * 1024;
+    if (capacity() / 8 < kBatchBytes) return {0, 0};
+    return {256, static_cast<int>(kBatchBytes >> 20)};
+  }
   Buffer malloc(size_t size) override {
     @autoreleasepool {
     if (!size) return Buffer(nullptr);
@@ -123,6 +130,9 @@ class Loan final : public mlx::core::allocator::Allocator {
   mlx::core::allocator::Buffer malloc(size_t n) override {return arena_->malloc(n);}
   void free(mlx::core::allocator::Buffer buffer) override {arena_->free(buffer);}
   size_t size(mlx::core::allocator::Buffer buffer) const override {return arena_->size(buffer);}
+  std::pair<int, int> command_buffer_limits() const override {
+    return arena_->command_buffer_limits();
+  }
  private:
   ArenaHandle arena_;
   std::shared_ptr<Owner> owner_;

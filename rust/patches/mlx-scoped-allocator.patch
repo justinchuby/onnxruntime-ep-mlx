@@ -12,21 +12,29 @@ index f6d1a4a..2d480ab 100644
            ${CMAKE_CURRENT_SOURCE_DIR}/device.cpp
            ${CMAKE_CURRENT_SOURCE_DIR}/dtype.cpp
 diff --git a/mlx/allocator.h b/mlx/allocator.h
-index 6ef8599..26dcce2 100644
+index 6ef8599..83c97c5 100644
 --- a/mlx/allocator.h
 +++ b/mlx/allocator.h
 @@ -4,6 +4,7 @@
- 
+
  #include <cstdlib>
  #include <functional>
 +#include <memory>
  #include <utility>
- 
+
  #include "mlx/api.h"
-@@ -62,47 +63,116 @@ class MLX_API Allocator {
- 
+@@ -58,51 +59,124 @@ class MLX_API Allocator {
+   Allocator& operator=(const Allocator& other) = delete;
+   Allocator& operator=(Allocator&& other) = delete;
+   virtual ~Allocator() = default;
++
++  // An allocator with a bounded arena can amortize submission overhead.
++  // A zero component retains the device default.
++  virtual std::pair<int, int> command_buffer_limits() const { return {0, 0}; }
+ };
+
  MLX_API Allocator& allocator();
- 
+
 +using AllocatorOwner = std::shared_ptr<Allocator>;
 +
 +MLX_API const AllocatorOwner& current_scope();
@@ -49,7 +57,7 @@ index 6ef8599..26dcce2 100644
 +}
 +
  using Deleter = std::function<void(Buffer)>;
- 
+
 -// The allocator owns data from malloc
 +// Data alias ownership and physical storage completion are independent.
 +// Array donation observes shared_ptr<Data> uniqueness. GPU completion retains
@@ -77,14 +85,13 @@ index 6ef8599..26dcce2 100644
 -  }
 +  Data(Data&& other) noexcept = default;
 +  ~Data() = default;
--
-+
+
    Buffer buffer() const& {
 -    return buffer_;
 +    return storage_ ? storage_->buffer : Buffer(nullptr);
    }
    Buffer buffer() const&& = delete;
- 
+
 +  size_t allocation_size() const {
 +    return storage_->origin->size(storage_->buffer);
 +  }
@@ -104,8 +111,7 @@ index 6ef8599..26dcce2 100644
 +  StorageLease retain_storage() const {
 +    return storage_;
    }
--
-+
+
   private:
 -  Buffer buffer_;
 -  Deleter deleter_;
@@ -146,21 +152,21 @@ index 6ef8599..26dcce2 100644
 +  }
 +
 +  std::shared_ptr<StorageOwner> storage_;
- 
+
 -  explicit Data(Buffer buffer) : buffer_(buffer), owned_(true) {}
 +  explicit Data(Buffer buffer, AllocatorOwner scope = current_scope())
 +      : storage_(make_storage(buffer, nullptr, std::move(scope), true)) {}
    friend Data malloc(size_t size);
    friend Data cu::malloc_async(size_t size, cu::CommandEncoder& encoder);
  };
- 
+
  inline Data malloc(size_t size) {
 -  return Data(allocator().malloc(size));
 +  auto scope = current_scope();
 +  auto buffer = selected_allocator(scope).malloc(size);
 +  return Data(buffer, std::move(scope));
  }
- 
+
  // Make a Buffer from a raw pointer of the given size without a copy.  If a
 diff --git a/mlx/array.cpp b/mlx/array.cpp
 index cf49a0f..f32212d 100644
@@ -228,8 +234,39 @@ index bb262d0..4561234 100644
    return allocator::Data(
        allocator().malloc_async(
            size, encoder.device().cuda_device(), encoder.stream()));
+diff --git a/mlx/backend/metal/device.cpp b/mlx/backend/metal/device.cpp
+index 493e8e3..d2b6883 100644
+--- a/mlx/backend/metal/device.cpp
++++ b/mlx/backend/metal/device.cpp
+@@ -534,8 +534,12 @@ void CommandEncoder::wait_event(Event event, uint64_t value) {
+   wait_events_.push_back(std::move(event));
+ }
+
+-bool CommandEncoder::needs_commit() const {
++bool CommandEncoder::needs_commit(std::pair<int, int> limits) const {
+   auto [max_ops, max_mb] = device_.get_max_ops_mb_per_buffer();
++  static const bool explicit_ops = std::getenv("MLX_MAX_OPS_PER_BUFFER") != nullptr;
++  static const bool explicit_mb = std::getenv("MLX_MAX_MB_PER_BUFFER") != nullptr;
++  if (!explicit_ops && limits.first > max_ops) max_ops = limits.first;
++  if (!explicit_mb && limits.second > max_mb) max_mb = limits.second;
+   return (buffer_ops_ > max_ops) || ((buffer_sizes_ >> 20) > max_mb);
+ }
+
+diff --git a/mlx/backend/metal/device.h b/mlx/backend/metal/device.h
+index 305a35a..dc7a1d8 100644
+--- a/mlx/backend/metal/device.h
++++ b/mlx/backend/metal/device.h
+@@ -97,7 +97,7 @@ class MLX_API CommandEncoder {
+   void end_encoding(bool wait_in_flight = false);
+   void wait_event(Event event, uint64_t value);
+   void signal_event(Event event, uint64_t value);
+-  bool needs_commit() const;
++  bool needs_commit(std::pair<int, int> limits) const;
+   void commit(std::function<void()> completion = nullptr);
+   void synchronize();
+
 diff --git a/mlx/backend/metal/eval.cpp b/mlx/backend/metal/eval.cpp
-index 43a6fb9..390b931 100644
+index 43a6fb9..3451944 100644
 --- a/mlx/backend/metal/eval.cpp
 +++ b/mlx/backend/metal/eval.cpp
 @@ -1,5 +1,7 @@
@@ -237,13 +274,13 @@ index 43a6fb9..390b931 100644
  #include <memory>
 +#include <optional>
 +#include "mlx/allocator_epoch.h"
- 
+
  #include "mlx/backend/gpu/eval.h"
  #include "mlx/backend/metal/device.h"
 @@ -32,7 +34,35 @@ void eval(array& arr) {
    auto& encoder = metal::get_command_encoder(s);
    auto* command_buffer = encoder.get_command_buffer();
- 
+
 +  auto scope = allocator::current_scope();
    auto outputs = arr.outputs();
 +  using CapturedStorage = std::vector<allocator::Data::StorageLease>;
@@ -276,9 +313,9 @@ index 43a6fb9..390b931 100644
    {
      // If the array is a tracer hold a reference
      // to its inputs so they don't get donated
-@@ -42,28 +72,21 @@ void eval(array& arr) {
+@@ -42,29 +72,22 @@ void eval(array& arr) {
      }
- 
+
      debug_set_primitive_buffer_label(command_buffer, arr.primitive());
 -    arr.primitive().eval_gpu(arr.inputs(), outputs);
 -  }
@@ -301,8 +338,9 @@ index 43a6fb9..390b931 100644
 +    }
    }
 +  capture_outputs();
- 
-   if (encoder.needs_commit()) {
+
+-  if (encoder.needs_commit()) {
++  if (encoder.needs_commit(scope ? scope->command_buffer_limits() : std::pair{0, 0})) {
      encoder.end_encoding();
      scheduler::notify_new_task(s);
 -    encoder.commit([s, buffers = std::move(buffers)]() {
@@ -314,6 +352,7 @@ index 43a6fb9..390b931 100644
 -        [buffers = std::move(buffers)](MTL::CommandBuffer* cbuf) {});
    }
  }
+
 diff --git a/mlx/scheduler.cpp b/mlx/scheduler.cpp
 index 572e236..21673db 100644
 --- a/mlx/scheduler.cpp
@@ -372,10 +411,10 @@ index cad704b..7948f0f 100644
          }
 diff --git a/mlx/allocator_epoch.h b/mlx/allocator_epoch.h
 new file mode 100644
-index 0000000..b65ce6c
+index 0000000..a937dcb
 --- /dev/null
 +++ b/mlx/allocator_epoch.h
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,21 @@
 +#pragma once
 +#include "mlx/allocator.h"
 +namespace mlx::core::allocator {
@@ -386,6 +425,7 @@ index 0000000..b65ce6c
 +  Buffer malloc(size_t size) override;
 +  void free(Buffer buffer) override;
 +  size_t size(Buffer buffer) const override;
++  std::pair<int, int> command_buffer_limits() const override;
 +  Buffer make_buffer(void* ptr, size_t size) override;
 +  void release(Buffer buffer) override;
 +  void complete() noexcept;
@@ -398,10 +438,10 @@ index 0000000..b65ce6c
 +} // namespace mlx::core::allocator
 diff --git a/mlx/allocator_scope.cpp b/mlx/allocator_scope.cpp
 new file mode 100644
-index 0000000..6df3bc9
+index 0000000..51f5c8a
 --- /dev/null
 +++ b/mlx/allocator_scope.cpp
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,88 @@
 +#include "mlx/allocator_epoch.h"
 +#include <atomic>
 +#include <cstdio>
@@ -465,6 +505,9 @@ index 0000000..6df3bc9
 +    std::fputs("MLX allocation epoch has unresolved storage; retain its origin and funding.\n", stderr);
 +    (void)state_.release();
 +  }
++}
++std::pair<int, int> AllocationEpoch::command_buffer_limits() const {
++  return state_->origin->command_buffer_limits();
 +}
 +Buffer AllocationEpoch::malloc(size_t size) { return state_->origin->malloc(size); }
 +void AllocationEpoch::free(Buffer buffer) { state_->defer({buffer, State::Action::Free}); }
