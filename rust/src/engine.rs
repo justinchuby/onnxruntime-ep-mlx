@@ -3326,6 +3326,34 @@ impl<'a> TranslationContext<'a> {
         self.shared_kv
     }
 
+    /// Register a single updated row without synchronizing to read live GPU
+    /// indices. Publication still checks the actual output/input address.
+    pub(crate) fn record_shared_scatter_row(
+        &mut self,
+        input: &TensorRef,
+        output: &OutRef,
+        slot: &TensorRef,
+        width: i64,
+    ) {
+        if !self.host_shape_ops_enabled()
+            || crate::device::enabled()
+            || !output.external
+            || input.source != Src::CtxInput
+            || !matches!(slot.source, Src::CtxInput | Src::Initializer)
+        {
+            return;
+        }
+        let Ok(indices) = self.read_ints(slot) else {
+            return;
+        };
+        if let [row] = indices.as_slice()
+            && *row >= -width
+            && *row < width
+        {
+            self.record_kv_present(&output.name, row.rem_euclid(width), 1, input.ctx_index, 0);
+        }
+    }
+
     /// Register a shared-buffer KV `present` output for delta copy-out. `offset`/`count` are the new
     /// K/V rows written this step (axis 2 of `[B,kv,cap,hd]`) and `past_ctx_index` is the ctx index
     /// of the matching `past` input (whose buffer `present` should alias). In the EAGER path this

@@ -100,16 +100,33 @@ pub(crate) unsafe fn build_plan(
 }
 
 fn recognize_scatter_slots(nodes: &mut [NodeDesc]) {
+    // Unsqueeze changes the index layout, not its scalar value. Preserve a
+    // direct Host source when Expand is fed by that common layout-only view.
+    let unsqueezed: HashMap<_, _> = nodes
+        .iter()
+        .filter_map(|node| {
+            if !node.domain.is_empty() || node.op_type != "Unsqueeze" {
+                return None;
+            }
+            Some((node.outputs.first()?.name.as_str(), node.inputs.first()?))
+        })
+        .collect();
     let expands: HashMap<_, _> = nodes
         .iter()
         .filter_map(|node| {
             if !node.domain.is_empty() || node.op_type != "Expand" {
                 return None;
             }
-            Some((
-                node.outputs.first()?.name.clone(),
-                node.inputs.first()?.clone(),
-            ))
+            let input = node.inputs.first()?;
+            let input = if input.source == Src::Intermediate {
+                unsqueezed
+                    .get(input.name.as_str())
+                    .copied()
+                    .unwrap_or(input)
+            } else {
+                input
+            };
+            Some((node.outputs.first()?.name.clone(), input.clone()))
         })
         .collect();
     for node in nodes {
