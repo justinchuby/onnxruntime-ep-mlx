@@ -47,7 +47,7 @@ impl Routing {
         }
     }
 
-    fn device_proven(&self) -> bool {
+    pub(crate) fn device_proven(&self) -> bool {
         matches!(self.values, RoutingValues::ProvenDevice { rows_per_expert_bound }
             if (1..=SMALL_GROUP_ROWS).contains(&rows_per_expert_bound))
     }
@@ -143,6 +143,11 @@ pub(crate) enum KernelKind {
 #[cfg(test)]
 thread_local! {
     static TEST_KERNEL_KIND: std::cell::Cell<Option<KernelKind>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn record_test_kernel_kind(kind: KernelKind) {
+    TEST_KERNEL_KIND.with(|observed| observed.set(Some(kind)));
 }
 
 #[cfg(test)]
@@ -261,7 +266,7 @@ impl Matmul<'_> {
         }
         .run(ctx, &inputs)?;
         #[cfg(test)]
-        TEST_KERNEL_KIND.with(|observed| observed.set(Some(kind)));
+        record_test_kernel_kind(kind);
         Ok(Some((y, kind)))
     }
 }
