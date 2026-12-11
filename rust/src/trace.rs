@@ -761,6 +761,11 @@ impl MlxTracer {
                 if delta { "delta" } else { "full" },
                 bytes as f64,
             );
+            self.push_counter(
+                "mlx.copyout_us",
+                if delta { "delta" } else { "full" },
+                dur.as_secs_f64() * 1_000_000.0,
+            );
         }
     }
 
