@@ -611,6 +611,7 @@ pub struct Plan {
     /// Cold internal array schedule; never an ORT boundary or a second executor.
     pub(crate) regional: Option<crate::regional::Schedule>,
     pub(crate) clamped_scatter_bounds: HashMap<usize, [TensorRef; 2]>,
+    widened_gemm_weights: HashMap<usize, TensorRef>,
 }
 
 impl Plan {
@@ -874,6 +875,7 @@ impl Plan {
         });
         let narrow_kv_inputs = narrow_shared_kv_inputs(&nodes);
         let clamped_scatter_bounds = clamped_scatter_bounds(&nodes);
+        let widened_gemm_weights = widened_gemm_weights(&nodes);
         Plan {
             nodes,
             cache: HashMap::new(),
@@ -894,8 +896,38 @@ impl Plan {
             general: CompiledSubgraph::new(CompiledConfig::general()),
             regional: None,
             clamped_scatter_bounds,
+            widened_gemm_weights,
         }
     }
+}
+
+fn widened_gemm_weights(nodes: &[NodeDesc]) -> HashMap<usize, TensorRef> {
+    let casts: HashMap<_, _> = nodes
+        .iter()
+        .filter_map(|node| {
+            if !node.domain.is_empty() || node.op_type != "Cast" {
+                return None;
+            }
+            let ([input], [output]) = (node.inputs.as_slice(), node.outputs.as_slice()) else {
+                return None;
+            };
+            (output.otype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT)
+                .then_some((output.name.as_str(), input))
+        })
+        .collect();
+    nodes
+        .iter()
+        .filter_map(|node| {
+            if !node.domain.is_empty() || node.op_type != "Gemm" {
+                return None;
+            }
+            let weight = node.inputs.get(1)?;
+            if weight.source != Src::Intermediate {
+                return None;
+            }
+            Some((node.node_id, (*casts.get(weight.name.as_str())?).clone()))
+        })
+        .collect()
 }
 
 // Recognize Min(Max(indices, lower), upper) over host scalar bounds.
@@ -2894,6 +2926,10 @@ impl<'a> TranslationContext<'a> {
         v.append(r);
         mlx::eval(&v)?;
         Ok(r)
+    }
+
+    pub(crate) fn widened_gemm_weight(&self, node_id: usize) -> Option<TensorRef> {
+        self.plan.widened_gemm_weights.get(&node_id).cloned()
     }
 
     pub(crate) fn scatter_has_nonnegative_clamp(&self, node_id: usize, width: i32) -> bool {
