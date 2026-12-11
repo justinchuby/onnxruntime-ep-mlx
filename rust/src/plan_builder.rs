@@ -115,7 +115,10 @@ fn recognize_scatter_slots(nodes: &mut [NodeDesc]) {
     for node in nodes {
         if node.domain.is_empty()
             && node.op_type == "ScatterElements"
-            && node.strings.get("reduction").is_none_or(|r| r == "none")
+            && node
+                .strings
+                .get("reduction")
+                .is_none_or(|r| r == "none" || r == "add")
             && let Some(indices) = node.inputs.get(1)
             && indices.source == Src::Intermediate
             && let Some(slot) = expands.get(&indices.name)

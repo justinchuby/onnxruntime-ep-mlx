@@ -447,7 +447,7 @@ fn scatter_elements_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(),
         ctx.bind(&n.outputs[0], result);
         return Ok(());
     }
-    if reduction == "none"
+    if matches!(reduction, "none" | "add")
         && extent == shape
         && index_shape[axis as usize] == 1
         && shape[axis as usize] > 0
@@ -459,12 +459,24 @@ fn scatter_elements_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(),
                 | mlx::mlx_dtype__MLX_BFLOAT16
         )
         && !ctx.shapeless_compile()
-        && let Some(slot) = n.scatter_slot.as_deref()
+        && let Some(slot_ref) = n.scatter_slot.as_deref()
         && crate::mlx::metal::is_gpu(ctx)?
     {
-        let slot = ctx.resolve(slot)?;
+        let slot = ctx.resolve(slot_ref)?;
         if ctx.size_of(slot) == 1 {
             let width = shape[axis as usize];
+            if reduction == "add" {
+                // Validate the original full-width scalar before normalization.
+                // Every expanded index has this same value.
+                let indices = ctx.read_ints_eval(slot_ref)?;
+                let bound = i64::from(width);
+                if !matches!(indices.as_slice(), [v] if *v >= -bound && *v < bound) {
+                    return Err(format!(
+                        "ScatterElements add: index outside [-{bound}, {}]; supply an index within the selected data axis",
+                        bound - 1
+                    ));
+                }
+            }
             let inner = gathernd_extent_product(&shape[axis as usize + 1..])?;
             let input = ctx.contiguous(data)?;
             let updates = ctx.contiguous(updates)?;
@@ -472,7 +484,11 @@ fn scatter_elements_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(),
                 name: c"mlx_scatter_single_slot",
                 source: include_str!("scatter_single_slot.metal"),
                 header: "",
-                templates: &[("WIDTH", width), ("INNER", inner)],
+                templates: &[
+                    ("WIDTH", width),
+                    ("INNER", inner),
+                    ("ADD", i32::from(reduction == "add")),
+                ],
                 shape: &shape,
                 dtype,
                 grid: [count, 1, 1],
@@ -5017,7 +5033,7 @@ mod schema_contract_tests {
     use crate::ops::test_helpers::*;
 
     #[test]
-    fn scatter_single_slot_replaces_rows_at_negative_index_on_metal() {
+    fn scatter_single_slot_updates_rows_and_validates_bounds_on_metal() {
         let stream = Stream::new_default_gpu();
         let mut plan = Plan::new(vec![]);
         let mut ctx = TranslationContext::new(
@@ -5046,6 +5062,22 @@ mod schema_contract_tests {
             "y",
             &[2, 2, 2],
             &[1., 2., 9., 10., 5., 6., 11., 12.],
+        );
+
+        scatter.strings.insert("reduction".into(), "add".into());
+        scatter_elements_op(&mut ctx, &scatter).unwrap();
+        assert_output(
+            &mut ctx,
+            "y",
+            &[2, 2, 2],
+            &[1., 2., 12., 14., 5., 6., 18., 20.],
+        );
+        let invalid = ctx.from_host_i64(&[i64::from(u32::MAX) + 1], &[1]);
+        ctx.bind(&output("slot"), invalid);
+        assert!(
+            scatter_elements_op(&mut ctx, &scatter)
+                .unwrap_err()
+                .contains("index outside")
         );
     }
 
