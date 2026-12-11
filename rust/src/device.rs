@@ -83,11 +83,14 @@ pub(crate) fn enabled() -> bool {
 }
 
 pub(crate) unsafe fn memory_info(api: &ort::OrtApi) -> Result<*mut ort::OrtMemoryInfo, MlxError> {
+    let create_memory_info = api.CreateMemoryInfo_V2.ok_or(
+        "MLX device tensors require CreateMemoryInfo_V2 to describe Apple GPU allocations; the active host bridge does not provide it",
+    )?;
     let mut info = ptr::null_mut();
     check(
         api,
         unsafe {
-            (api.CreateMemoryInfo_V2.unwrap())(
+            create_memory_info(
                 c"MLX".as_ptr(),
                 ort::OrtMemoryInfoDeviceType_OrtMemoryInfoDeviceType_GPU,
                 0x106B,
