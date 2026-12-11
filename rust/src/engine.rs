@@ -3358,6 +3358,35 @@ impl<'a> TranslationContext<'a> {
         Ok(())
     }
 
+    /// A regional template cannot inspect the runtime binding addresses.
+    /// Restore the delta in the parent using the original graph ports.
+    pub(crate) fn record_region_scatter_row(&mut self, node: &NodeDesc) -> Result<(), MlxError> {
+        let (Some(slot), Some(input), Some(output)) = (
+            node.scatter_slot.as_deref(),
+            node.inputs.first(),
+            node.outputs.first(),
+        ) else {
+            return Ok(());
+        };
+        if input.source != Src::CtxInput
+            || !output.external
+            || !matches!(slot.source, Src::CtxInput | Src::Initializer)
+            || !matches!(node.ints.get("axis"), Some(2 | -2))
+            || !node.strings.get("reduction").is_none_or(|r| r == "none")
+        {
+            return Ok(());
+        }
+        let shape = self.tensor_shape(input)?;
+        if let [_, _, width, _] = shape.as_slice()
+            && *width > 0
+        {
+            // Recognition certifies that Expand repeats this one scalar across
+            // the indices. A partial slab still changes only this one row.
+            self.record_shared_scatter_row(input, output, slot, *width)?;
+        }
+        Ok(())
+    }
+
     /// Register a shared-buffer KV `present` output for delta copy-out. `offset`/`count` are the new
     /// K/V rows written this step (axis 2 of `[B,kv,cap,hd]`) and `past_ctx_index` is the ctx index
     /// of the matching `past` input (whose buffer `present` should alias). In the EAGER path this

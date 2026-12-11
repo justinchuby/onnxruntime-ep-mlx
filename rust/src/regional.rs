@@ -606,7 +606,11 @@ impl Schedule {
         for (id, region) in self.regions.iter_mut().enumerate() {
             parent.translate_nodes(&nodes[cursor..region.schema.range.start])?;
             let original = &nodes[region.schema.range.clone()];
-            if !region.apply(parent, original, id, nodes.as_ptr() as usize)? {
+            if region.apply(parent, original, id, nodes.as_ptr() as usize)? {
+                for node in original {
+                    parent.record_region_scatter_row(node)?;
+                }
+            } else {
                 parent.translate_nodes(original)?;
             }
             cursor = region.schema.range.end;
