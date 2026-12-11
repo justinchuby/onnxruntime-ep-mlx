@@ -1833,6 +1833,44 @@ fn attention_qk_output_op(
     dt: mlx::mlx_dtype,
     mask: Option<mlx::mlx_array>,
 ) -> Result<mlx::mlx_array, MlxError> {
+    let scale_value = attr_scale(n, q_hd);
+    if dt == mlx::mlx_dtype__MLX_FLOAT32
+        && ctx.dtype_of(v) == dt
+        && q_hd == v_hd
+        && q_len > 0
+        && k_len > 0
+        && q_hd > 0
+        && scale_value.is_finite()
+        && scale_value > 0.0
+        && n.floats.get("softcap").copied().unwrap_or(0.0) == 0.0
+        && n.outputs.get(3).is_none_or(|output| output.name.is_empty())
+        && n.ints
+            .get("softmax_precision")
+            .is_none_or(|&precision| precision == 1)
+        && crate::mlx::metal::is_gpu(ctx)?
+    {
+        // Keep broadcast and grouped heads implicit in MLX. A short ONNX
+        // mask needs padding to express its implicit negative-infinity suffix.
+        let mask = match mask {
+            Some(mask)
+                if ctx
+                    .shape_of(mask)
+                    .last()
+                    .is_some_and(|&width| width != 1 && width != k_len) =>
+            {
+                Some(attention_mask_to_score_shape(
+                    ctx, mask, b, qh, q_len, k_len, dt,
+                )?)
+            }
+            mask => mask,
+        };
+        let overlay = attention_overlay_mask(ctx, n, b, q_len, k_len, past_len, dt, mask)?;
+        let out = sdpa_dispatch(ctx, q, k, v, scale_value, false, overlay, dt)?;
+        return match overlay {
+            Some(mask) => attention_zero_fully_masked_rows(ctx, out, mask),
+            None => Ok(out),
+        };
+    }
     let groups = qh / kvh;
     let k = gqa_repeat_heads_batched(ctx, k, b, kvh, groups, k_len, q_hd)?;
     let kt = ctx.transpose(k, &[0, 1, 3, 2])?;
@@ -5195,6 +5233,35 @@ mod tests {
             None,
             "MLX EP has no GPU fp64 Attention path, so the v25 DOUBLE request must be declined"
         );
+    }
+
+    #[test]
+    fn attention_v25_fused_gqa_preserves_short_and_all_masked_rows() {
+        use crate::ops::test_helpers::*;
+
+        let stream = Stream::new_default_gpu();
+        let mut plan = Plan::new(vec![]);
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        bind_float(&mut ctx, "q", &[1, 2, 1, 64], &[0.; 128]);
+        bind_float(&mut ctx, "k", &[1, 1, 3, 64], &[0.; 192]);
+        let mut values = [8.; 192];
+        values[..64].fill(2.);
+        bind_float(&mut ctx, "v", &[1, 1, 3, 64], &values);
+        let node = node("Attention", &["q", "k", "v", "mask"], 25);
+
+        bind_float(&mut ctx, "mask", &[2], &[0., f32::NEG_INFINITY]);
+        super::attention_op(&mut ctx, &node).unwrap();
+        assert_output(&mut ctx, "y", &[1, 2, 1, 64], &[2.; 128]);
+
+        bind_float(&mut ctx, "mask", &[2], &[f32::NEG_INFINITY; 2]);
+        super::attention_op(&mut ctx, &node).unwrap();
+        assert_output(&mut ctx, "y", &[1, 2, 1, 64], &[0.; 128]);
     }
 
     #[test]
