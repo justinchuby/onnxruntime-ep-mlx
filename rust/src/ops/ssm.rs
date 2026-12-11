@@ -673,7 +673,7 @@ fn linear_attention_scan(
     let qshape = ctx.shape_of(query);
     let (hq, dk) = (qshape[1], qshape[3]);
     // Bound per-lane register state, not legal operator inputs. Wider shapes retain the unroll.
-    if disabled || time <= 1 || b <= 0 || dk <= 0 || dk > 256 {
+    if disabled || time <= 0 || b <= 0 || dk <= 0 || dk > 256 {
         return Ok(None);
     }
     let Some(threads) = b
@@ -1368,7 +1368,9 @@ fn linear_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(),
         None
     };
 
-    if t_len > 1 {
+    // Decode can use the same register-resident recurrence as prefill
+    // when its working state is FP32.
+    if t_len > 1 || working_dt == mlx::mlx_dtype__MLX_FLOAT32 {
         if let Some((output, present)) = linear_attention_scan(
             ctx,
             state,
@@ -1391,7 +1393,7 @@ fn linear_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(),
             ctx.mark_fast("mlx_linear_attention_scan");
             return Ok(());
         }
-        if (257..=512).contains(&d_k) {
+        if t_len > 1 && (257..=512).contains(&d_k) {
             // Unused common preparation is not an evaluation root, but its arena handles can
             // are retained by owning graph outputs and the MLX specialization tape.
             if let Some((output, present)) =
