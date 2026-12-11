@@ -3741,7 +3741,7 @@ impl<'a> TranslationContext<'a> {
                 }
             }
             if let Some(started) = started {
-                tr.record_copyout(true, bytes as u64, started.elapsed());
+                tr.record_copyout(None, true, bytes as u64, started.elapsed());
             }
         }
         Ok(())
@@ -4018,7 +4018,7 @@ pub(crate) fn copy_out_raw_delta(
             }
         }
         if let Some(t0) = t0 {
-            tr.record_copyout(was_delta, moved_bytes, t0.elapsed());
+            tr.record_copyout(Some(&o.name), was_delta, moved_bytes, t0.elapsed());
         }
     }
     Ok(())
@@ -4103,7 +4103,12 @@ fn copy_out_kv_prefix(
         }
         moved += outer * run;
         if let Some(t0) = t0 {
-            tr.record_copyout(d.alias_ptr == dst as usize, moved as u64, t0.elapsed());
+            tr.record_copyout(
+                Some(&o.name),
+                d.alias_ptr == dst as usize,
+                moved as u64,
+                t0.elapsed(),
+            );
         }
     }
     Ok(())

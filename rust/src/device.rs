@@ -564,7 +564,7 @@ unsafe extern "C" fn copy_tensors(
                                 ptr::copy(array.data_bytes(), dst.cast_mut().cast(), bytes);
                             }
                             if let Some(started) = started {
-                                tracer.record_copyout(false, bytes as u64, started.elapsed());
+                                tracer.record_copyout(None, false, bytes as u64, started.elapsed());
                             }
                         }
                     } else {
