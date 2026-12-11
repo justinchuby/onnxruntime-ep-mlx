@@ -67,8 +67,15 @@ fetch_github_archive "ml-explore/mlx-c" "$MLXC_COMMIT" "$SOURCE"
 fetch_github_archive "ml-explore/mlx" "$MLX_COMMIT" "$MLX_SOURCE"
 # Apply only the reviewed downstream patch to this fresh immutable source pin.
 # Never mutate an upstream checkout or accept a partially applied patch.
-git -C "$MLX_SOURCE" apply --check "$SCOPED_PATCH"
-git -C "$MLX_SOURCE" apply "$SCOPED_PATCH"
+# The archive is not a Git checkout. If BUILD_ROOT is inside an existing
+# checkout, do not let git apply walk up to the enclosing repository.
+PATCH_CEILING="$(cd -- "$BUILD_ROOT" && pwd -P)"
+GIT_CEILING_DIRECTORIES="$PATCH_CEILING" git -C "$MLX_SOURCE" apply --check "$SCOPED_PATCH"
+GIT_CEILING_DIRECTORIES="$PATCH_CEILING" git -C "$MLX_SOURCE" apply "$SCOPED_PATCH"
+if ! grep -q "class MLX_API ScopedAllocator" "$MLX_SOURCE/mlx/allocator.h"; then
+  echo "Scoped allocator patch did not reach the MLX source tree: $MLX_SOURCE" >&2
+  exit 1
+fi
 fetch_github_archive "fmtlib/fmt" "407c905e45ad75fc29bf0f9bb7c5c2fd3475976f" "$FMT_SOURCE"
 fetch_github_archive "nlohmann/json" "9cca280a4d0ccf0c08f47a99aa71d1b0e52f8d03" "$JSON_SOURCE"
 fetch_github_archive "antirez/gguf-tools" "8fa6eb65236618e28fd7710a0fba565f7faa1848" "$GGUFLIB_SOURCE"
