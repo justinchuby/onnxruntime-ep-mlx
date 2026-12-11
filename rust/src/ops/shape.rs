@@ -447,6 +447,46 @@ fn scatter_elements_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(),
         ctx.bind(&n.outputs[0], result);
         return Ok(());
     }
+    if reduction == "none"
+        && extent == shape
+        && index_shape[axis as usize] == 1
+        && shape[axis as usize] > 0
+        && let Ok(count) = i32::try_from(ctx.size_of(data))
+        && matches!(
+            dtype,
+            mlx::mlx_dtype__MLX_FLOAT16
+                | mlx::mlx_dtype__MLX_FLOAT32
+                | mlx::mlx_dtype__MLX_BFLOAT16
+        )
+        && !ctx.shapeless_compile()
+        && let Some(slot) = n.scatter_slot.as_deref()
+        && crate::mlx::metal::is_gpu(ctx)?
+    {
+        let slot = ctx.resolve(slot)?;
+        if ctx.size_of(slot) == 1 {
+            let width = shape[axis as usize];
+            let inner = gathernd_extent_product(&shape[axis as usize + 1..])?;
+            let input = ctx.contiguous(data)?;
+            let updates = ctx.contiguous(updates)?;
+            let output = crate::mlx::metal::Kernel {
+                name: c"mlx_scatter_single_slot",
+                source: include_str!("scatter_single_slot.metal"),
+                header: "",
+                templates: &[("WIDTH", width), ("INNER", inner)],
+                shape: &shape,
+                dtype,
+                grid: [count, 1, 1],
+                group: [256, 1, 1],
+            }
+            .run(
+                ctx,
+                &[("source", input), ("updates", updates), ("slot", slot)],
+            )?;
+            ctx.mark_fast("mlx_scatter_single_slot");
+            ctx.bind(&n.outputs[0], output);
+            return Ok(());
+        }
+    }
     let binary_counts = dtype == mlx::mlx_dtype__MLX_INT64 && ctx.scatter_counts_bools(n.node_id);
     if reduction == "add" && dtype == mlx::mlx_dtype__MLX_INT64 && !binary_counts {
         check_i64_scatter_axis_updates(i64::from(index_shape[axis as usize]))?;
@@ -4975,6 +5015,39 @@ mod tests {
 mod schema_contract_tests {
     use super::*;
     use crate::ops::test_helpers::*;
+
+    #[test]
+    fn scatter_single_slot_replaces_rows_at_negative_index_on_metal() {
+        let stream = Stream::new_default_gpu();
+        let mut plan = Plan::new(vec![]);
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        bind_float(
+            &mut ctx,
+            "data",
+            &[2, 2, 2],
+            &[1., 2., 3., 4., 5., 6., 7., 8.],
+        );
+        bind_float(&mut ctx, "updates", &[2, 1, 2], &[9., 10., 11., 12.]);
+        bind_indices(&mut ctx, &[2, 1, 2], &[-1; 4], false);
+        let slot = ctx.from_host_i64(&[-1], &[1]);
+        ctx.bind(&output("slot"), slot);
+        let mut scatter = node("ScatterElements", &["data", "indices", "updates"], 29);
+        scatter.ints.insert("axis".into(), 1);
+        scatter.scatter_slot = Some(Box::new(reference("slot")));
+        scatter_elements_op(&mut ctx, &scatter).unwrap();
+        assert_output(
+            &mut ctx,
+            "y",
+            &[2, 2, 2],
+            &[1., 2., 9., 10., 5., 6., 11., 12.],
+        );
+    }
 
     #[test]
     fn version29_gather_and_scatter_mean_live_indices() {

@@ -46,7 +46,7 @@ pub(crate) unsafe fn build_plan(
     let sidecars = unsafe { GraphSidecars::capture(api, graph, &snapshot, &context_initializers)? };
     let ctx_input_names = boundary_names(&ctx_inputs, &snapshot);
     let no_enclosing_initializers = HashMap::new();
-    let nodes = build_graph(
+    let mut nodes = build_graph(
         api,
         &snapshot,
         &sidecars,
@@ -59,6 +59,7 @@ pub(crate) unsafe fn build_plan(
         immutable_sources,
     )?;
 
+    recognize_scatter_slots(&mut nodes);
     let has_control_flow = any_control_flow(&nodes);
     let has_compile_barrier = has_compile_barrier(&nodes);
     let mut plan = Plan::new(nodes);
@@ -96,6 +97,32 @@ pub(crate) unsafe fn build_plan(
         plan.regional = crate::regional::Schedule::build(&plan.nodes);
     }
     Ok(plan)
+}
+
+fn recognize_scatter_slots(nodes: &mut [NodeDesc]) {
+    let expands: HashMap<_, _> = nodes
+        .iter()
+        .filter_map(|node| {
+            if !node.domain.is_empty() || node.op_type != "Expand" {
+                return None;
+            }
+            Some((
+                node.outputs.first()?.name.clone(),
+                node.inputs.first()?.clone(),
+            ))
+        })
+        .collect();
+    for node in nodes {
+        if node.domain.is_empty()
+            && node.op_type == "ScatterElements"
+            && node.strings.get("reduction").is_none_or(|r| r == "none")
+            && let Some(indices) = node.inputs.get(1)
+            && indices.source == Src::Intermediate
+            && let Some(slot) = expands.get(&indices.name)
+        {
+            node.scatter_slot = Some(Box::new(slot.clone()));
+        }
+    }
 }
 
 fn fence_live_shape_values(plan: &mut Plan) {

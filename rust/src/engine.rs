@@ -249,6 +249,7 @@ pub struct NodeDesc {
     pub(crate) qdq: Option<Box<crate::ops::qdq::QuantizedMatMul>>,
     pub(crate) lut4: Option<Box<crate::ops::lut4::LookupMatMul>>,
     pub(crate) packed_weight: Option<Box<crate::ops::packed::FusedWeight>>,
+    pub(crate) scatter_slot: Option<Box<TensorRef>>,
 }
 
 impl NodeDesc {
@@ -279,6 +280,9 @@ impl NodeDesc {
                 visit(input);
             }
         }
+        if let Some(slot) = self.scatter_slot.as_deref() {
+            visit(slot);
+        }
         if let Some(pattern) = &self.packed_weight {
             pattern.visit_dependencies(visit);
         }
@@ -301,6 +305,9 @@ impl NodeDesc {
             if input.source != Src::Absent {
                 visit(input);
             }
+        }
+        if let Some(slot) = self.scatter_slot.as_deref_mut() {
+            visit(slot);
         }
         if let Some(pattern) = &mut self.packed_weight {
             pattern.visit_dependencies_mut(visit);
@@ -339,6 +346,7 @@ impl NodeDesc {
             qdq: None,
             lut4: None,
             packed_weight: None,
+            scatter_slot: None,
         }
     }
 }
