@@ -633,6 +633,7 @@ pub struct Plan {
     pub general: CompiledSubgraph,
     /// Cold internal array schedule; never an ORT boundary or a second executor.
     pub(crate) regional: Option<crate::regional::Schedule>,
+    defer_scatter_validation: bool,
     pub(crate) clamped_scatter_bounds: HashMap<usize, [TensorRef; 2]>,
     widened_gemm_weights: HashMap<usize, TensorRef>,
     pub(crate) binary_scatter_counts: HashSet<usize>,
@@ -900,6 +901,13 @@ impl Plan {
         let narrow_kv_inputs = narrow_shared_kv_inputs(&nodes);
         let clamped_scatter_bounds = clamped_scatter_bounds(&nodes);
         let binary_scatter_counts = binary_scatter_counts(&nodes);
+        let defer_scatter_validation = nodes.iter().all(|node| {
+            node.subgraphs.is_empty()
+                && (crate::registry::semantic_state(node) == crate::registry::SemanticState::Stateless
+                    // These handlers return explicit state outputs and do not mutate inputs.
+                    || (node.domain.is_empty()
+                        && matches!(node.op_type.as_str(), "LinearAttention" | "CausalConvWithState" | "Attention")))
+        });
         let widened_gemm_weights = widened_gemm_weights(&nodes);
         Plan {
             nodes,
@@ -920,6 +928,7 @@ impl Plan {
             prefill: CompiledSubgraph::new(CompiledConfig::prefill()),
             general: CompiledSubgraph::new(CompiledConfig::general()),
             regional: None,
+            defer_scatter_validation,
             clamped_scatter_bounds,
             widened_gemm_weights,
             binary_scatter_counts,
@@ -1218,6 +1227,7 @@ pub struct TranslationContext<'a> {
     /// Evaluated MLX arrays that must be copied back into mutable ORT input buffers for
     /// side-effecting ops such as PagedAttention's in-place KV-cache update.
     input_writebacks: Vec<InputWriteback>,
+    scatter_validation: Option<Vec<(mlxsys::mlx_array, i64)>>,
     patched_alias_outputs: HashSet<String>,
     borrowed_runtime_inputs: bool,
     /// True while translating inside the GENERAL compiled-subgraph closure trace. In this mode the
@@ -1276,6 +1286,7 @@ impl<'a> TranslationContext<'a> {
             compiled_valid_past: 0,
             kv_deltas: HashMap::new(),
             input_writebacks: Vec::new(),
+            scatter_validation: None,
             patched_alias_outputs: HashSet::new(),
             borrowed_runtime_inputs: false,
             in_general_trace: false,
@@ -3068,6 +3079,22 @@ impl<'a> TranslationContext<'a> {
         self.plan.widened_gemm_weights.get(&node_id).cloned()
     }
 
+    pub(crate) fn defer_scatter_slot_check(
+        &mut self,
+        slot: mlxsys::mlx_array,
+        width: i64,
+    ) -> Result<bool, MlxError> {
+        if self.scatter_validation.is_none() {
+            return Ok(false);
+        }
+        let slot = self.astype(slot, mlxsys::mlx_dtype__MLX_INT64)?;
+        self.scatter_validation
+            .as_mut()
+            .unwrap()
+            .push((slot, width));
+        Ok(true)
+    }
+
     pub(crate) fn scatter_counts_bools(&self, node_id: usize) -> bool {
         self.plan.binary_scatter_counts.contains(&node_id)
     }
@@ -3565,6 +3592,12 @@ impl<'a> TranslationContext<'a> {
     /// Translate every node, cast+collect boundary outputs, one `mlx_eval`, copy each output back
     /// across the ORT boundary. Faithful port of `ExecuteEager`.
     pub fn execute(&mut self) -> Result<(), MlxError> {
+        // Only functional eager execution can wait until the output boundary
+        // to reject a bad slot. The shader itself never accesses that slot.
+        self.scatter_validation = (self.plan.defer_scatter_validation
+            && !self.plan.native_attention_decode
+            && !self.plan.narrow_shared_kv)
+            .then(Vec::new);
         let nodes = std::mem::take(&mut self.plan.nodes);
         // Detach the schedule while its independent templates may trace. No
         // callback reaches this ParentPlan or borrows this TranslationContext.
@@ -3615,6 +3648,11 @@ impl<'a> TranslationContext<'a> {
             outs.append(writeback.array);
             writebacks.push((writeback.destination, index, writeback.copies));
         }
+        let checks = self.scatter_validation.take().unwrap_or_default();
+        let check_offset = outs.size();
+        for &(slot, _) in &checks {
+            outs.append(slot);
+        }
         // VectorArray owns references to every boundary root, whose lazy graphs keep their
         // dependencies alive. Per-node handles must not pin every intermediate allocation
         // after its final consumer has executed (notably large unpacked lookup matrices).
@@ -3624,8 +3662,10 @@ impl<'a> TranslationContext<'a> {
         self.frozen_views.clear();
         self.input_writebacks.clear();
         self.arena.clear();
-        let mut device_outputs =
-            !ext.is_empty() && writebacks.is_empty() && !self.borrowed_runtime_inputs;
+        let mut device_outputs = !ext.is_empty()
+            && writebacks.is_empty()
+            && checks.is_empty()
+            && !self.borrowed_runtime_inputs;
         if device_outputs {
             for (index, output) in ext.iter().enumerate() {
                 let array = outs.get(index);
@@ -3669,6 +3709,19 @@ impl<'a> TranslationContext<'a> {
             tr.record_phase("eval", t0.elapsed());
         }
         tr.sample_gpu_counters();
+        for (i, (_, width)) in checks.into_iter().enumerate() {
+            let array = outs.get(check_offset + i);
+            let value = self
+                .ready_ints(array.as_raw())
+                .and_then(|values| values.first().copied())
+                .ok_or("ScatterElements add: evaluated slot is unavailable")?;
+            if value < -width || value >= width {
+                return Err(format!(
+                    "ScatterElements add: index {value} outside [-{width}, {}]; supply an index within the selected data axis",
+                    width - 1,
+                ));
+            }
+        }
         for (index, o) in ext.iter().enumerate() {
             let a = outs.get(index);
             self.copy_out(o, a.as_raw())?;
@@ -4232,6 +4285,33 @@ mod tests {
         assert_eq!(ctx.read_ints_array(input).unwrap(), [1, 2, 3, 4]);
         let view = ctx.transpose(input, &[1, 0]).unwrap();
         assert_eq!(ctx.read_ints_array(view).unwrap(), [1, 3, 2, 4]);
+    }
+
+    #[test]
+    fn deferred_scatter_validates_original_value_and_can_retry() {
+        let stream = mlx::Stream::new_default_gpu();
+        let mut plan = Plan::new(vec![]);
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        let slot = ctx.scalar_i64(i64::from(u32::MAX) + 1);
+        assert!(!ctx.defer_scatter_slot_check(slot, 4).unwrap());
+        ctx.scatter_validation = Some(Vec::new());
+        assert!(ctx.defer_scatter_slot_check(slot, 4).unwrap());
+        assert!(
+            ctx.finish_boundary(&[])
+                .unwrap_err()
+                .contains("index 4294967296 outside")
+        );
+
+        ctx.scatter_validation = Some(Vec::new());
+        let slot = ctx.scalar_i64(-4);
+        assert!(ctx.defer_scatter_slot_check(slot, 4).unwrap());
+        ctx.finish_boundary(&[]).unwrap();
     }
 
     #[test]

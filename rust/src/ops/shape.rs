@@ -465,7 +465,7 @@ fn scatter_elements_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(),
         let slot = ctx.resolve(slot_ref)?;
         if ctx.size_of(slot) == 1 {
             let width = shape[axis as usize];
-            if reduction == "add" {
+            if reduction == "add" && !ctx.defer_scatter_slot_check(slot, i64::from(width))? {
                 // Validate the original full-width scalar before normalization.
                 // Every expanded index has this same value.
                 let indices = ctx.read_ints_eval(slot_ref)?;
