@@ -1533,6 +1533,24 @@ fn slice_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> 
             reverse_axes.push((ax, s, e, step));
         }
     }
+    if rank == 1
+        && shape[0] <= 64
+        && reverse_axes.is_empty()
+        && ctx.host_shape_ops_enabled()
+        && n.host_shape_arithmetic()
+        && let Some(values) = ctx.ready_ints(data)
+    {
+        // Reuse the validated ONNX bounds. Keep shape vectors ready for the
+        // next reshape or allocation without scheduling an MLX evaluation.
+        let sliced: Vec<_> = (start[0]..stop[0])
+            .step_by(stride[0] as usize)
+            .map(|index| values[index as usize])
+            .collect();
+        let result = ctx.from_host_i64(&sliced, &[sliced.len() as i32]);
+        ctx.bind(&n.outputs[0], result);
+        ctx.mark_fast("host_shape_arithmetic");
+        return Ok(());
+    }
     let mut r = ctx.emit(|res, s| unsafe {
         mlx::mlx_slice(
             res,

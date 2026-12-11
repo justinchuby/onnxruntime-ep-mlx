@@ -258,7 +258,7 @@ impl NodeDesc {
         matches!(self.domain.as_str(), "" | "ai.onnx")
             && matches!(
                 self.op_type.as_str(),
-                "Gather" | "Concat" | "Add" | "Sub" | "Mul"
+                "Gather" | "Concat" | "Add" | "Sub" | "Mul" | "Slice"
             )
             && self.inputs.iter().any(|input| input.shape_const)
             && self.inputs.iter().all(|input| {
@@ -1313,7 +1313,7 @@ impl<'a> TranslationContext<'a> {
         result
     }
 
-    fn host_shape_ops_enabled(&self) -> bool {
+    pub(crate) fn host_shape_ops_enabled(&self) -> bool {
         !self.in_compiled_trace && !self.in_general_trace && !self.rope_dynamic
     }
 
@@ -1383,7 +1383,7 @@ impl<'a> TranslationContext<'a> {
                     return Ok(());
                 }
                 let result = self.with_shape_stream(|ctx| handler(ctx, node));
-                if result.is_ok() {
+                if result.is_ok() && self.path_mark.is_none() {
                     self.mark_fast("mlx_cpu_shape");
                 }
                 return result;
@@ -1393,7 +1393,7 @@ impl<'a> TranslationContext<'a> {
     }
 
     fn try_ready_shape_arithmetic(&mut self, node: &NodeDesc) -> Result<bool, MlxError> {
-        if !node.host_shape_arithmetic() {
+        if !node.host_shape_arithmetic() || node.op_type == "Slice" {
             return Ok(false);
         }
         let mut inputs = Vec::with_capacity(node.inputs.len());
@@ -3137,7 +3137,7 @@ impl<'a> TranslationContext<'a> {
         self.read_ints_array(a)
     }
 
-    fn ready_ints(&self, a: mlxsys::mlx_array) -> Option<Vec<i64>> {
+    pub(crate) fn ready_ints(&self, a: mlxsys::mlx_array) -> Option<Vec<i64>> {
         unsafe extern "C" {
             fn onnxruntime_mlx_available_int64(a: mlxsys::mlx_array) -> *const i64;
         }
