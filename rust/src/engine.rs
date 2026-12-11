@@ -1435,14 +1435,24 @@ impl<'a> TranslationContext<'a> {
                 (vec![count], result)
             }
             (op @ ("Add" | "Sub" | "Mul"), [(lhs, a), (rhs, b)])
-                if lhs.is_empty() && rhs.is_empty() =>
+                if lhs == rhs || lhs.is_empty() || rhs.is_empty() =>
             {
-                let value = match op {
-                    "Add" => a[0].wrapping_add(b[0]),
-                    "Sub" => a[0].wrapping_sub(b[0]),
-                    _ => a[0].wrapping_mul(b[0]),
+                let (shape, count) = if lhs.is_empty() {
+                    (rhs, b.len())
+                } else {
+                    (lhs, a.len())
                 };
-                (vec![], vec![value])
+                let mut result = Vec::with_capacity(count);
+                for i in 0..count {
+                    let x = a[if lhs.is_empty() { 0 } else { i }];
+                    let y = b[if rhs.is_empty() { 0 } else { i }];
+                    result.push(match op {
+                        "Add" => x.wrapping_add(y),
+                        "Sub" => x.wrapping_sub(y),
+                        _ => x.wrapping_mul(y),
+                    });
+                }
+                (shape.clone(), result)
             }
             _ => return Ok(false),
         };
