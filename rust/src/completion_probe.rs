@@ -66,30 +66,43 @@ unsafe extern "C" {
         count: usize,
     ) -> *mut c_void;
     fn nxrt_mlx_onnx_read_release(lease: *mut c_void);
-    fn nxrt_mlx_onnx_read_import(lease: *mut c_void, shape: *const i32, rank: usize)
-    -> *mut c_void;
+    fn nxrt_mlx_onnx_read_import(
+        lease: *mut c_void,
+        shape: *const i32,
+        rank: usize,
+        fp16: bool,
+    ) -> *mut c_void;
 }
 
+type ReadBinding = Option<(*const c_void, *mut c_void)>;
 thread_local! {
-    static READ_BINDING: Cell<Option<(*const c_void, *mut c_void)>> = const { Cell::new(None) };
+    static READ_BINDING: Cell<[ReadBinding; 2]> = const { Cell::new([None; 2]) };
 }
 
 unsafe extern "C" fn bind_read(token: *const c_void, lease: *mut c_void) -> i32 {
     READ_BINDING.with(|binding| {
-        if token.is_null() || lease.is_null() || binding.get().is_some() {
+        let mut bindings = binding.get();
+        if token.is_null()
+            || lease.is_null()
+            || bindings.iter().flatten().any(|&(bound, _)| bound == token)
+        {
             return 1;
         }
-        binding.set(Some((token, lease)));
+        let Some(slot) = bindings.iter_mut().find(|slot| slot.is_none()) else {
+            return 1;
+        };
+        *slot = Some((token, lease));
+        binding.set(bindings);
         0
     })
 }
 
 extern "C" fn unbind_read() {
-    READ_BINDING.set(None);
+    READ_BINDING.set([None; 2]);
 }
 
 pub(crate) fn has_read_binding() -> bool {
-    READ_BINDING.get().is_some()
+    READ_BINDING.get().iter().any(Option::is_some)
 }
 
 pub(crate) fn import_read(
@@ -98,19 +111,27 @@ pub(crate) fn import_read(
     dtype: u32,
     host_access: bool,
 ) -> Result<Option<crate::mlx::Array>, String> {
-    let Some((_, lease)) = READ_BINDING.get().filter(|(bound, _)| *bound == token) else {
+    let Some((_, lease)) = READ_BINDING
+        .get()
+        .into_iter()
+        .flatten()
+        .find(|(bound, _)| *bound == token)
+    else {
         return Ok(None);
     };
-    if host_access || dtype != ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT {
+    let fp16 = dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
+    if host_access
+        || (!fp16 && dtype != ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT)
+    {
         return Err(
-            "resident fixture input needs a GPU float32 view; Host access is not allowed".into(),
+            "resident fixture input needs a matching GPU floating-point view; Host access is not allowed".into(),
         );
     }
     let shape = shape
         .iter()
         .map(|&dim| crate::engine::dim_i32(dim))
         .collect::<Result<Vec<_>, _>>()?;
-    let ctx = unsafe { nxrt_mlx_onnx_read_import(lease, shape.as_ptr(), shape.len()) };
+    let ctx = unsafe { nxrt_mlx_onnx_read_import(lease, shape.as_ptr(), shape.len(), fp16) };
     if ctx.is_null() {
         return Err("resident read lease cannot import this shape or prove non-donation".into());
     }
@@ -270,6 +291,83 @@ extern "C" fn nxrt_mlx_onnx_resident_append_fixture_v1() -> *const c_void {
     static API: AppendApi = AppendApi {
         submit: append_compiled_updates,
         scope: nxrt_mlx_onnx_append_scope,
+    };
+    std::ptr::from_ref(&API).cast()
+}
+
+unsafe extern "C" {
+    fn nxrt_mlx_fp16_prefix_create(heads: i32, capacity: i32, width: i32) -> *mut c_void;
+    fn nxrt_mlx_fp16_prefix_destroy(pair: *mut c_void);
+    fn nxrt_mlx_fp16_prefix_append(
+        pair: *mut c_void,
+        start: i32,
+        rows: i32,
+        key: mlx::mlx_array,
+        value: mlx::mlx_array,
+        lose_commit: bool,
+    ) -> i32;
+    fn nxrt_mlx_fp16_prefix_acquire(pair: *mut c_void, rows: i32, out: *mut *mut c_void) -> i32;
+}
+
+unsafe extern "C" fn append_fp16_prefix(
+    pair: *mut c_void,
+    start: i32,
+    rows: i32,
+    api: *const ort::OrtApi,
+    key: *const ort::OrtValue,
+    value: *const ort::OrtValue,
+    lose_commit: bool,
+) -> i32 {
+    match std::panic::catch_unwind(|| unsafe {
+        let key = crate::device::completed_fixture_output(&*api, key)?;
+        let value = crate::device::completed_fixture_output(&*api, value)?;
+        Ok::<_, String>(nxrt_mlx_fp16_prefix_append(
+            pair,
+            start,
+            rows,
+            key.as_raw(),
+            value.as_raw(),
+            lose_commit,
+        ))
+    }) {
+        Ok(Ok(status)) => status,
+        Ok(Err(error)) => {
+            log::error!("MLX FP16 prefix could not complete the staged update pair: {error}");
+            0
+        }
+        Err(_) => 2,
+    }
+}
+
+#[repr(C)]
+struct Fp16PrefixApi {
+    create: unsafe extern "C" fn(i32, i32, i32) -> *mut c_void,
+    destroy: unsafe extern "C" fn(*mut c_void),
+    append: unsafe extern "C" fn(
+        *mut c_void,
+        i32,
+        i32,
+        *const ort::OrtApi,
+        *const ort::OrtValue,
+        *const ort::OrtValue,
+        bool,
+    ) -> i32,
+    acquire: unsafe extern "C" fn(*mut c_void, i32, *mut *mut c_void) -> i32,
+    release_read: unsafe extern "C" fn(*mut c_void),
+    bind_read: unsafe extern "C" fn(*const c_void, *mut c_void) -> i32,
+    unbind_read: extern "C" fn(),
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn nxrt_mlx_fp16_prefix_fixture_v1() -> *const c_void {
+    static API: Fp16PrefixApi = Fp16PrefixApi {
+        create: nxrt_mlx_fp16_prefix_create,
+        destroy: nxrt_mlx_fp16_prefix_destroy,
+        append: append_fp16_prefix,
+        acquire: nxrt_mlx_fp16_prefix_acquire,
+        release_read: nxrt_mlx_onnx_read_release,
+        bind_read,
+        unbind_read,
     };
     std::ptr::from_ref(&API).cast()
 }

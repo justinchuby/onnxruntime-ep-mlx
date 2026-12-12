@@ -69,6 +69,13 @@ allocation generations and exact write sets. Neither owner can mint a read
 lease while the command is pending. If completion is unproven, both owners
 and both sources remain pinned and the owners cannot be reused.
 
+The feature-only FP16 prefix table fixes BNSH geometry at pair creation and
+accepts only the next contiguous append. It advances a shared cursor after a
+successful wait on the paired Metal command. It derives read ranges from that
+cursor and refuses any shape other than the full logical prefix. FP16 views
+retain the physical per-head stride and pin both backing lifetimes through
+their leases; ordinary device arrays are unchanged.
+
 ## Large-decoder partition metadata
 
 The EP infers residual layer boundaries from graph topology for decoders of

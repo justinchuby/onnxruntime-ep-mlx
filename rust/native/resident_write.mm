@@ -277,8 +277,9 @@ using ReceiptHandle = std::shared_ptr<WriteReceipt>;
 
 class ReadLease final : public mx::allocator::Allocator {
  public:
-  ReadLease(OwnerHandle owner, WriteSet intervals)
-      : owner_(std::move(owner)), intervals_(std::move(intervals)) {
+  using Shape = std::array<int32_t, 4>;
+  ReadLease(OwnerHandle owner, WriteSet intervals, std::optional<Shape> prefix = {})
+      : owner_(std::move(owner)), intervals_(std::move(intervals)), prefix_(prefix) {
     owner_->readers.fetch_add(1);
   }
   ~ReadLease() override { owner_->readers.fetch_sub(1); }
@@ -294,9 +295,11 @@ class ReadLease final : public mx::allocator::Allocator {
   size_t start() const { return intervals().front().start; }
   size_t bytes() const { return intervals().back().source + intervals().back().bytes; }
   const std::vector<WriteInterval>& intervals() const { return *intervals_; }
+  const std::optional<Shape>& prefix() const { return prefix_; }
  private:
   OwnerHandle owner_;
   WriteSet intervals_;
+  std::optional<Shape> prefix_;
 };
 
 using ReadHandle = std::shared_ptr<ReadLease>;
@@ -344,11 +347,15 @@ extern "C" void nxrt_mlx_onnx_read_release(void* raw) noexcept {
 }
 
 extern "C" void* nxrt_mlx_onnx_read_import(void* raw, const int32_t* shape,
-                                          size_t rank) noexcept {
+                                          size_t rank, bool fp16) noexcept {
   try {
     const auto& lease = *static_cast<ReadHandle*>(raw);
-    if (!rank) return nullptr;
-    size_t bytes = sizeof(float);
+    if (!rank || fp16 != lease->prefix().has_value() ||
+        (fp16 && (rank != 4 || !std::equal(shape, shape + rank, lease->prefix()->begin())))) {
+      return nullptr;
+    }
+    const size_t itemsize = fp16 ? 2 : sizeof(float);
+    size_t bytes = itemsize;
     for (size_t i = 0; i < rank; ++i) {
       if (shape[i] <= 0 || static_cast<size_t>(shape[i]) > lease->bytes() / bytes) return nullptr;
       bytes *= static_cast<size_t>(shape[i]);
@@ -358,14 +365,14 @@ extern "C" void* nxrt_mlx_onnx_read_import(void* raw, const int32_t* shape,
     // keeps the owner unavailable to writers through escaped GPU views.
     auto imported = std::make_unique<mx::array>(
         mx::allocator::Data(mx::allocator::Buffer(lease->raw()), [](auto) {}, lease),
-        mx::Shape(shape, shape + rank), mx::float32);
+        mx::Shape(shape, shape + rank), fp16 ? mx::float16 : mx::float32);
     auto strides = imported->strides();
     auto flags = imported->flags();
     auto elements = imported->size();
     const auto& intervals = lease->intervals();
     if (intervals.size() > 1) {
       if (rank != 4 || elements / shape[2] / shape[3] != intervals.size()) return nullptr;
-      const auto chunk = static_cast<size_t>(shape[2]) * shape[3] * sizeof(float);
+      const auto chunk = static_cast<size_t>(shape[2]) * shape[3] * itemsize;
       const auto head_stride = intervals[1].start - lease->start();
       for (size_t i = 0; i < intervals.size(); ++i) {
         const auto relative = intervals[i].start - lease->start();
@@ -373,17 +380,98 @@ extern "C" void* nxrt_mlx_onnx_read_import(void* raw, const int32_t* shape,
           return nullptr;
         }
       }
-      if (head_stride / sizeof(float) > std::numeric_limits<int64_t>::max() /
+      if (head_stride / itemsize > std::numeric_limits<int64_t>::max() /
                                             static_cast<size_t>(shape[1])) return nullptr;
-      strides[1] = head_stride / sizeof(float);
+      strides[1] = head_stride / itemsize;
       strides[0] = strides[1] * shape[1];
-      elements = (intervals.back().start - lease->start() + chunk) / sizeof(float);
+      elements = (intervals.back().start - lease->start() + chunk) / itemsize;
       flags = {false, false, false};
     }
-    imported->copy_shared_buffer(*imported, strides, flags, elements, lease->start() / sizeof(float));
+    imported->copy_shared_buffer(*imported, strides, flags, elements, lease->start() / itemsize);
     if (imported->is_donatable()) return nullptr;
     return imported.release();
   } catch (...) { return nullptr; }
+}
+
+// The only authority to derive FP16 ranges is this fixed physical geometry and
+// the cursor advanced by a successfully waited paired command on this thread.
+struct PrefixPair {
+  std::array<OwnerHandle, 2> owners;
+  const int32_t heads, capacity, width;
+  int32_t committed = 0;
+
+  bool available() const {
+    return owners[0]->thread == std::this_thread::get_id() &&
+           !owners[0]->unavailable && !owners[1]->unavailable;
+  }
+
+  std::vector<WriteInterval> intervals(int32_t start, int32_t rows) const {
+    const size_t row_bytes = 2 * static_cast<size_t>(width);
+    const size_t chunk = rows * row_bytes;
+    std::vector<WriteInterval> result;
+    result.reserve(heads);
+    for (size_t head = 0; head < static_cast<size_t>(heads); ++head) {
+      result.push_back({head * chunk, (head * capacity + start) * row_bytes, chunk});
+    }
+    return result;
+  }
+};
+
+extern "C" void* nxrt_mlx_fp16_prefix_create(int32_t heads, int32_t capacity, int32_t width) noexcept {
+  try {
+    if (heads <= 0 || capacity <= 0 || width <= 0 || width % 2 != 0) return nullptr;
+    const size_t stride = 2 * static_cast<size_t>(width);
+    if (static_cast<size_t>(heads) > SIZE_MAX / stride / capacity) return nullptr;
+    const auto bytes = stride * heads * capacity;
+    return new PrefixPair{{allocate_resident(bytes), allocate_resident(bytes)}, heads, capacity, width};
+  } catch (...) { return nullptr; }
+}
+
+extern "C" void nxrt_mlx_fp16_prefix_destroy(void* pair) noexcept {
+  delete static_cast<PrefixPair*>(pair);
+}
+
+extern "C" int nxrt_mlx_fp16_prefix_append(void* raw, int32_t start, int32_t rows,
+    mlx_array key, mlx_array value, bool lose_commit) noexcept {
+  auto& pair = *static_cast<PrefixPair*>(raw);
+  try {
+    if (!pair.available() || start != pair.committed || rows <= 0 || rows > pair.capacity - start) {
+      return pair.available() ? 0 : 2;
+    }
+    const mx::Shape expected{1, pair.heads, rows, pair.width};
+    const auto& k = *static_cast<const mx::array*>(key.ctx);
+    const auto& v = *static_cast<const mx::array*>(value.ctx);
+    if (k.shape() != expected || v.shape() != expected ||
+        k.dtype() != mx::float16 || v.dtype() != mx::float16) return 0;
+    const auto intervals = pair.intervals(start, rows);
+    const std::array requests{
+        WriteRequest{pair.owners[0], k, intervals},
+        WriteRequest{pair.owners[1], v, intervals}};
+    lose_commit_result = lose_commit;
+    const auto result = submit_writes(requests);
+    lose_commit_result = false;
+    if (result.status == SubmitStatus::not_submitted) return 0;
+    if (result.status != SubmitStatus::submitted ||
+        wait_resident_write(*result.receipt) != WaitStatus::completed) return 2;
+    pair.committed = start + rows;
+    return 1;
+  } catch (...) { return pair.available() ? 0 : 2; }
+}
+
+extern "C" int nxrt_mlx_fp16_prefix_acquire(void* raw, int32_t rows, void** out) noexcept {
+  out[0] = nullptr;
+  out[1] = nullptr;
+  try {
+    const auto& pair = *static_cast<PrefixPair*>(raw);
+    if (!pair.available() || rows <= 0 || rows != pair.committed) return 1;
+    const auto intervals = std::make_shared<const std::vector<WriteInterval>>(pair.intervals(0, rows));
+    const ReadLease::Shape shape{1, pair.heads, rows, pair.width};
+    auto k = std::make_unique<ReadHandle>(std::make_shared<ReadLease>(pair.owners[0], intervals, shape));
+    auto v = std::make_unique<ReadHandle>(std::make_shared<ReadLease>(pair.owners[1], intervals, shape));
+    out[0] = k.release();
+    out[1] = v.release();
+    return 0;
+  } catch (...) { return 1; }
 }
 
 extern "C" void* nxrt_mlx_onnx_write_create(size_t bytes, uint64_t* generation_id) noexcept {
@@ -522,7 +610,7 @@ extern "C" int nxrt_mlx_test_resident_write(char* error, size_t capacity) noexce
             "a live read lease must exclude another write");
     constexpr int32_t read_shape[] = {2};
     std::unique_ptr<mx::array> view(static_cast<mx::array*>(
-        nxrt_mlx_onnx_read_import(read.get(), read_shape, 1)));
+        nxrt_mlx_onnx_read_import(read.get(), read_shape, 1, false)));
     require(view && !view->is_donatable() && view->buffer().ptr() == (__bridge void*)target->buffer,
             "the reader must borrow the original Metal buffer without donation or copying");
     read.reset();
