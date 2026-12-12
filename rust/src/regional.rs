@@ -691,7 +691,13 @@ impl Region {
         }
         let mut input = VectorArray::new();
         self.schema.visit_arguments(|reference| {
-            input.append(parent.resolve(reference)?);
+            let array = parent.resolve(reference).map_err(|error| {
+                format!(
+                    "MLX region {:?} input '{}': {error}",
+                    self.schema.range, reference.name
+                )
+            })?;
+            input.append(array);
             Ok::<_, MlxError>(())
         })?;
         // Initial regional capture is explicitly shape-keyed, not shapeless.

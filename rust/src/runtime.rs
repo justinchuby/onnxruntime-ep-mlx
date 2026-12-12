@@ -123,6 +123,28 @@ impl SubgraphComputeInfo {
         base.CreateState = Some(create_state);
         base.Compute = Some(compute);
         base.ReleaseState = Some(release_state);
+        let host_attention = if std::env::var_os("ONNXRUNTIME_EP_MLX_HOST_KV_ATTENTION")
+            .is_some_and(|value| !value.is_empty() && value != "0")
+        {
+            crate::host_attention::Regions::recognize(&plan.nodes)
+        } else {
+            crate::host_attention::Regions::default()
+        };
+        let mut plan = plan;
+        if !host_attention.is_empty()
+            && plan.regional.is_some()
+            && std::env::var_os("ONNXRUNTIME_EP_MLX_HOST_KV_EAGER").is_none()
+        {
+            let mut scheduled = plan.nodes.clone();
+            for node in &mut scheduled {
+                if host_attention.capture_boundary(node) {
+                    node.compile_shape_safety = crate::registry::CompileShapeSafety::EagerOnly {
+                        reason: "Host cache overlay is lowered at the parent boundary",
+                    };
+                }
+            }
+            plan.host_attention_regional = crate::regional::Schedule::build(&scheduled);
+        }
         Box::into_raw(Box::new(Self {
             base,
             ort_api,
@@ -138,11 +160,7 @@ impl SubgraphComputeInfo {
             } else {
                 Vec::new()
             },
-            host_attention: if std::env::var_os("ONNXRUNTIME_EP_MLX_HOST_KV_ATTENTION").is_some() {
-                crate::host_attention::Regions::recognize(&plan.nodes)
-            } else {
-                crate::host_attention::Regions::default()
-            },
+            host_attention,
             plan: Mutex::new(plan),
         }))
     }
@@ -445,8 +463,12 @@ unsafe fn compute_body(
         tr.note_thread("mlx.ep.compute");
         let _region = tr.subgraph_region(plan.nodes.len());
         tr.sample_gpu_counters();
-        let publication = match crate::host_alias::preflight(info.ort_api, kctx, &info.host_aliases)
-        {
+        let publication = match crate::host_alias::preflight(
+            info.ort_api,
+            kctx,
+            &info.host_aliases,
+            !info.host_attention.is_empty(),
+        ) {
             Ok(publication) => publication,
             Err(error) => return ep_fail_status(api, error),
         };
@@ -467,9 +489,15 @@ unsafe fn compute_body(
             }
         }
         let host_alias = !publication.outputs.is_empty();
+        let host_attention = info.host_attention.any_active(&publication);
         let native_batch_supported = !plan.native_attention_decode
             || crate::compiled::detect_batch_size(info.ort_api, kctx, &plan) == Some(1);
-        if !host_alias && plan.compiled.enabled && seq_len == Some(1) && native_batch_supported {
+        if !host_alias
+            && !host_attention
+            && plan.compiled.enabled
+            && seq_len == Some(1)
+            && native_batch_supported
+        {
             let pre_valid = plan.compiled.valid;
             match crate::compiled::try_compiled(
                 &mut *plan,
@@ -492,7 +520,11 @@ unsafe fn compute_body(
                 Err(message) => return compiled_failure(api, "decode", message),
             }
         }
-        if !host_alias && plan.prefill.enabled && matches!(seq_len, Some(length) if length > 1) {
+        if !host_alias
+            && !host_attention
+            && plan.prefill.enabled
+            && matches!(seq_len, Some(length) if length > 1)
+        {
             let pre_valid = plan.prefill.valid;
             match crate::compiled::try_compiled(
                 &mut *plan,
@@ -518,7 +550,7 @@ unsafe fn compute_body(
                 Err(message) => return compiled_failure(api, "prefill", message),
             }
         }
-        if !host_alias && plan.general.enabled {
+        if !host_alias && !host_attention && plan.general.enabled {
             let pre_valid = plan.general.valid;
             match crate::compiled::try_compiled(
                 &mut *plan,
@@ -557,7 +589,7 @@ unsafe fn compute_body(
 
         let mut context = TranslationContext::new(&mut plan, info.ort_api, kctx, stream, resources);
         context.host_alias_publication = publication;
-        if !info.host_attention.is_empty() && !context.host_alias_publication.outputs.is_empty() {
+        if host_attention {
             context.host_attention = Some(&info.host_attention);
         }
         match context.execute() {

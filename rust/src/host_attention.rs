@@ -7,8 +7,8 @@ use crate::sys::{mlx, ort};
 
 #[derive(Default)]
 pub(crate) struct Regions {
-    attention: HashMap<usize, Attention>,
-    skipped: HashMap<usize, usize>,
+    attention: HashMap<String, Attention>,
+    skipped: HashMap<String, String>,
 }
 
 struct Pair {
@@ -57,7 +57,9 @@ impl Regions {
                     .iter()
                     .all(|input| input.source == Src::Absent)
                 && node.outputs.first().is_some_and(|out| {
-                    out.otype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
+                    !out.name.is_empty()
+                        && out.otype
+                            == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
                 })
                 && node.outputs[1..].iter().all(|out| out.name.is_empty())
                 && node.ints.is_empty()
@@ -102,12 +104,15 @@ impl Regions {
                             .as_ref()
                             .map(|slot| slot.ctx_index)
                 {
+                    let output_name = &node.outputs[0].name;
                     for member in [&key.scatter, &key.cast, &value.scatter, &value.cast] {
-                        regions.skipped.insert(member.node_id, node.node_id);
+                        regions
+                            .skipped
+                            .insert(member.outputs[0].name.clone(), output_name.clone());
                     }
                     regions
                         .attention
-                        .insert(node.node_id, Attention { key, value });
+                        .insert(output_name.clone(), Attention { key, value });
                 }
             }
             for output in &node.outputs {
@@ -119,21 +124,42 @@ impl Regions {
         regions
     }
 
-    fn active(&self, id: usize, publication: &Publication) -> Option<&Attention> {
-        let region = self.attention.get(&id)?;
-        let key = publication
-            .outputs
-            .get(&region.key.scatter.outputs[0].name)?;
-        let value = publication
-            .outputs
-            .get(&region.value.scatter.outputs[0].name)?;
-        (key.row == value.row && key.shape == value.shape && key.destination != value.destination)
-            .then_some(region)
+    pub(crate) fn capture_boundary(&self, node: &NodeDesc) -> bool {
+        node.outputs.first().is_some_and(|output| {
+            self.skipped.contains_key(&output.name) || self.attention.contains_key(&output.name)
+        })
     }
 
-    pub(crate) fn contains_active(&self, id: usize, publication: &Publication) -> bool {
-        self.active(*self.skipped.get(&id).unwrap_or(&id), publication)
-            .is_some()
+    pub(crate) fn any_active(&self, publication: &Publication) -> bool {
+        self.attention
+            .keys()
+            .any(|name| self.active(name, publication).is_some())
+    }
+
+    fn active(&self, name: &str, publication: &Publication) -> Option<(&Attention, bool)> {
+        let region = self.attention.get(name)?;
+        let key = &region.key.scatter.outputs[0].name;
+        let value = &region.value.scatter.outputs[0].name;
+        for (bindings, compact) in [
+            (&publication.outputs, true),
+            (&publication.isolated_reads, false),
+        ] {
+            if let (Some(key), Some(value)) = (bindings.get(key), bindings.get(value))
+                && key.row == value.row
+                && key.shape == value.shape
+                && key.destination != value.destination
+            {
+                return Some((region, compact));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn contains_active(&self, node: &NodeDesc, publication: &Publication) -> bool {
+        node.outputs.first().is_some_and(|output| {
+            let attention = self.skipped.get(&output.name).unwrap_or(&output.name);
+            self.active(attention, publication).is_some()
+        })
     }
 
     pub(crate) fn translate(
@@ -141,17 +167,31 @@ impl Regions {
         node: &NodeDesc,
         ctx: &mut TranslationContext,
     ) -> Result<bool, MlxError> {
-        if let Some(&id) = self.skipped.get(&node.node_id) {
-            return Ok(self.active(id, &ctx.host_alias_publication).is_some());
-        }
-        let Some(region) = self.active(node.node_id, &ctx.host_alias_publication) else {
+        let Some(output) = node.outputs.first() else {
             return Ok(false);
         };
-        if !region.fuse(node, ctx)? {
-            // A dynamic shape or device can decline. Replay the four deferred
+        if let Some(attention) = self.skipped.get(&output.name) {
+            let Some((_, compact)) = self.active(attention, &ctx.host_alias_publication) else {
+                return Ok(false);
+            };
+            if !compact && node.op_type == "ScatterElements" {
+                // A snapshot still owns the old bytes. Preserve the full
+                // distinct output, and isolate its input for the overlay read.
+                ctx.copy_isolated_attention_input(&node.inputs[0])?;
+                return Ok(false);
+            }
+            return Ok(true);
+        }
+        let Some((region, compact)) = self.active(&output.name, &ctx.host_alias_publication) else {
+            return Ok(false);
+        };
+        if !region.fuse(node, ctx, compact)? {
+            // A dynamic mask or device can decline. Restore deferred graph
             // producers before invoking the ordinary Attention handler.
             for pair in [&region.key, &region.value] {
-                crate::registry::translate(ctx, &pair.scatter)?;
+                if compact {
+                    crate::registry::translate(ctx, &pair.scatter)?;
+                }
                 crate::registry::translate(ctx, &pair.cast)?;
             }
             return Ok(false);
@@ -161,7 +201,12 @@ impl Regions {
 }
 
 impl Attention {
-    fn fuse(&self, node: &NodeDesc, ctx: &mut TranslationContext) -> Result<bool, MlxError> {
+    fn fuse(
+        &self,
+        node: &NodeDesc,
+        ctx: &mut TranslationContext,
+        compact: bool,
+    ) -> Result<bool, MlxError> {
         if !crate::mlx::metal::is_gpu(ctx)? {
             return Ok(false);
         }
@@ -171,10 +216,12 @@ impl Attention {
         let v = ctx.resolve(&self.value.scatter.inputs[0])?;
         let new_k = ctx.resolve(&self.key.scatter.inputs[2])?;
         let new_v = ctx.resolve(&self.value.scatter.inputs[2])?;
-        if [&self.key, &self.value].iter().any(|pair| {
-            !ctx.registered_host_aliases
-                .contains(&pair.scatter.inputs[0].ctx_index)
-        }) {
+        if compact
+            && [&self.key, &self.value].iter().any(|pair| {
+                !ctx.registered_host_aliases
+                    .contains(&pair.scatter.inputs[0].ctx_index)
+            })
+        {
             return Ok(false);
         }
         let qshape = ctx.shape_of(q);
@@ -276,8 +323,10 @@ impl Attention {
         }
         .run(ctx, &[("partial", partial)])?;
         ctx.bind(&node.outputs[0], output);
-        ctx.bind_host_attention_row(&self.key.scatter.outputs[0], new_k);
-        ctx.bind_host_attention_row(&self.value.scatter.outputs[0], new_v);
+        if compact {
+            ctx.bind_host_attention_row(&self.key.scatter.outputs[0], new_k);
+            ctx.bind_host_attention_row(&self.value.scatter.outputs[0], new_v);
+        }
         let visible_rows = if ctx.profiling_host_alias_materialization() {
             let mask_i32 = ctx.astype(mask, mlx::mlx_dtype__MLX_INT32)?;
             let count = ctx.emit(|result, stream| unsafe {
@@ -497,7 +546,19 @@ mod tests {
         let mut nodes = fixture();
         let regions = Regions::recognize(&nodes);
         assert_eq!(regions.skipped.len(), 4);
-        assert!(regions.attention.contains_key(&4));
+        assert!(regions.attention.contains_key("score"));
+        for member in &mut nodes {
+            member.node_id = 0;
+        }
+        let regions = Regions::recognize(&nodes);
+        assert_eq!(regions.skipped.len(), 4);
+        let unrelated = node(
+            0,
+            "Swish",
+            vec![input("x", Src::CtxInput)],
+            output("unrelated", true, F32),
+        );
+        assert!(!regions.capture_boundary(&unrelated));
 
         let reader = node(
             5,

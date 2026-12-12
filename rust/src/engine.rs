@@ -633,6 +633,7 @@ pub struct Plan {
     pub general: CompiledSubgraph,
     /// Cold internal array schedule; never an ORT boundary or a second executor.
     pub(crate) regional: Option<crate::regional::Schedule>,
+    pub(crate) host_attention_regional: Option<crate::regional::Schedule>,
     defer_scatter_validation: bool,
     pub(crate) clamped_scatter_bounds: HashMap<usize, [TensorRef; 2]>,
     widened_gemm_weights: HashMap<usize, TensorRef>,
@@ -928,6 +929,7 @@ impl Plan {
             prefill: CompiledSubgraph::new(CompiledConfig::prefill()),
             general: CompiledSubgraph::new(CompiledConfig::general()),
             regional: None,
+            host_attention_regional: None,
             defer_scatter_validation,
             clamped_scatter_bounds,
             widened_gemm_weights,
@@ -3713,6 +3715,21 @@ impl<'a> TranslationContext<'a> {
         result
     }
 
+    pub(crate) fn copy_isolated_attention_input(
+        &mut self,
+        input: &TensorRef,
+    ) -> Result<(), MlxError> {
+        let (data, shape, dtype) = self.read_ctx_input(input.ctx_index)?;
+        let shape = shape
+            .into_iter()
+            .map(dim_i32)
+            .collect::<Result<Vec<_>, _>>()?;
+        let owned = Array::from_data(data, &shape, mlx_dtype_from_onnx(dtype));
+        let raw = self.keep_input(owned);
+        self.env.insert(input.name.clone(), raw);
+        Ok(())
+    }
+
     pub(crate) fn bind_host_attention_row(&mut self, output: &OutRef, row: mlxsys::mlx_array) {
         self.bind(output, row);
         self.host_attention_rows.insert(output.name.clone());
@@ -3722,18 +3739,24 @@ impl<'a> TranslationContext<'a> {
         self.host_attention.is_some_and(|regions| {
             nodes
                 .iter()
-                .any(|node| regions.contains_active(node.node_id, &self.host_alias_publication))
+                .any(|node| regions.contains_active(node, &self.host_alias_publication))
         })
     }
 
     pub(crate) fn translate_nodes(&mut self, nodes: &[NodeDesc]) -> Result<(), MlxError> {
         for node in nodes {
+            let context = |error| {
+                format!(
+                    "MLX {} node {} ({}): {error}",
+                    node.op_type, node.node_id, node.name
+                )
+            };
             if let Some(regions) = self.host_attention
-                && regions.translate(node, self)?
+                && regions.translate(node, self).map_err(context)?
             {
                 continue;
             }
-            crate::registry::translate(self, node)?;
+            crate::registry::translate(self, node).map_err(context)?;
         }
         Ok(())
     }
@@ -3807,7 +3830,12 @@ impl<'a> TranslationContext<'a> {
         let nodes = std::mem::take(&mut self.plan.nodes);
         // Detach the schedule while its independent templates may trace. No
         // callback reaches this ParentPlan or borrows this TranslationContext.
-        let mut schedule = self.plan.regional.take();
+        let host_attention = self.host_attention.is_some();
+        let mut schedule = if host_attention {
+            self.plan.host_attention_regional.take()
+        } else {
+            self.plan.regional.take()
+        };
         let tr = crate::trace::tracer();
         let mut result = {
             let _phase = tr.phase("translate");
@@ -3817,7 +3845,11 @@ impl<'a> TranslationContext<'a> {
                 self.translate_nodes(&nodes)
             }
         };
-        self.plan.regional = schedule;
+        if host_attention {
+            self.plan.host_attention_regional = schedule;
+        } else {
+            self.plan.regional = schedule;
+        }
         if result.is_ok() {
             result = self.finish_boundary(&nodes);
         }
@@ -3855,13 +3887,15 @@ impl<'a> TranslationContext<'a> {
                 }
             }
         }
-        if self
+        if let Some(name) = self
             .host_alias_publication
             .outputs
             .keys()
-            .any(|name| !ext.iter().any(|out| out.name == *name))
+            .find(|name| !ext.iter().any(|out| out.name == **name))
         {
-            return Err("MLX Host alias did not produce a certified cache output".into());
+            return Err(format!(
+                "MLX Host alias did not produce certified cache output '{name}'"
+            ));
         }
         let mut writebacks = Vec::with_capacity(self.input_writebacks.len());
         for writeback in self.input_writebacks.drain(..) {
