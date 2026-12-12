@@ -28,6 +28,46 @@ struct Control {
   }
 };
 using ProbeControlRef = std::shared_ptr<Control>;
+
+// Unlike the lazy MLX path, this fixture has exactly one command which can
+// access the original allocation. Metal's wait covers terminal Error as well
+// as Completed; only Completed may publish the test observation.
+struct ExactJoin {
+  id<MTLCommandBuffer> command;
+  ~ExactJoin() { [command waitUntilCompleted]; }
+};
+
+void read_with_exact_join(const mx::array& input, const ProbeControlRef& control) {
+  if (input.is_donatable() || input.offset() < 0) {
+    throw std::runtime_error("exact Metal join requires non-donatable original input");
+  }
+  auto source = (__bridge id<MTLBuffer>)input.buffer().ptr();
+  auto device = source.device;
+  auto queue = [device newCommandQueue];
+  auto result = [device newBufferWithLength:sizeof(float) options:MTLResourceStorageModeShared];
+  auto command = [queue commandBuffer];
+  if (!queue || !result || !command) {
+    throw std::runtime_error("exact Metal join could not allocate its command or independent result");
+  }
+  [command encodeWaitForEvent:control->gate value:1];
+  auto blit = [command blitCommandEncoder];
+  if (!blit) throw std::runtime_error("exact Metal join could not create its read encoder");
+  [blit copyFromBuffer:source sourceOffset:input.offset()
+              toBuffer:result destinationOffset:0 size:sizeof(float)];
+  [blit endEncoding];
+  auto pin = control;
+  [command addCompletedHandler:^(id<MTLCommandBuffer> done) {
+    if (done.status == MTLCommandBufferStatusCompleted) {
+      pin->value.store(*static_cast<const float*>(result.contents), std::memory_order_release);
+      pin->completed.store(true, std::memory_order_release);
+    }
+  }];
+  [command commit];
+  ExactJoin join{command};
+  control->encoded.store(true, std::memory_order_release);
+  throw std::runtime_error("injected completion error after explicit Metal commit");
+}
+
 class Read final : public mx::Primitive {
  public:
   Read(mx::Stream stream, ProbeControlRef control, bool publish_result = true)
@@ -100,7 +140,9 @@ extern "C" int nxrt_mlx_probe_submit(void* raw, mlx_array input, mlx_stream stre
       throw std::runtime_error("completion probe requires a nonempty float32 input");
     auto control = *static_cast<ProbeControlRef*>(raw);
     auto execution_stream = *static_cast<mx::Stream*>(stream.ctx);
-    if (control->mode == 5) {
+    if (control->mode == 6) {
+      read_with_exact_join(array, control);
+    } else if (control->mode == 5) {
       std::optional<mx::array> output;
       output.emplace(array.shape(), array.dtype(),
           std::make_shared<Read>(execution_stream, control, false), std::vector<mx::array>{array});
