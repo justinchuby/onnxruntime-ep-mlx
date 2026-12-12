@@ -65,9 +65,21 @@ pub(crate) fn import_read(
         .iter()
         .map(|&dim| crate::engine::dim_i32(dim))
         .collect::<Result<Vec<_>, _>>()?;
+    unsafe { import_lease(lease, &shape, fp16) }.map(Some)
+}
+
+/// `lease` must be an owned, live native read handle on this invocation's thread.
+pub(crate) unsafe fn import_lease(
+    lease: *mut c_void,
+    shape: &[i32],
+    fp16: bool,
+) -> Result<crate::mlx::Array, String> {
+    if lease.is_null() {
+        return Err("resident read has no live view handle".into());
+    }
     let ctx = unsafe { nxrt_mlx_onnx_read_import(lease, shape.as_ptr(), shape.len(), fp16) };
     if ctx.is_null() {
         return Err("resident read lease cannot import this shape or prove non-donation".into());
     }
-    Ok(Some(crate::mlx::Array::from_raw(mlx::mlx_array { ctx })))
+    Ok(crate::mlx::Array::from_raw(mlx::mlx_array { ctx }))
 }

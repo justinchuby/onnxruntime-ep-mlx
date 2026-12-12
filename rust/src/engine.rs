@@ -601,6 +601,8 @@ impl CompiledSubgraph {
 pub struct Plan {
     #[cfg(all(feature = "completion-test-probe", nxrt_resources))]
     pub(crate) runtime_prefix_probe: bool,
+    #[cfg(all(feature = "completion-test-probe", nxrt_resources))]
+    pub(crate) owned_reader_profile: Option<crate::runtime_prefix_probe::OwnedReaderProfile>,
     pub(crate) immutable_inputs: crate::resources::ImmutableInputCache,
     /// One immutable mathematical fact per binding. Declared before `nodes`
     /// so keys are dropped before the nodes' retained owned payloads.
@@ -932,6 +934,8 @@ impl Plan {
         Plan {
             #[cfg(all(feature = "completion-test-probe", nxrt_resources))]
             runtime_prefix_probe: false,
+            #[cfg(all(feature = "completion-test-probe", nxrt_resources))]
+            owned_reader_profile: None,
             nodes,
             cache: HashMap::new(),
             binary_scale_facts: HashMap::new(),

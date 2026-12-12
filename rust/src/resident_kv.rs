@@ -7,6 +7,9 @@ use crate::{
 };
 use std::{ffi::c_void, panic::catch_unwind, ptr, thread};
 
+#[cfg(feature = "completion-test-probe")]
+mod owned_reader;
+
 unsafe extern "C" {
     fn nxrt_mlx_fp16_prefix_host_funded() -> bool;
     fn nxrt_mlx_fp16_prefix_create(heads: i32, capacity: i32, width: i32) -> *mut c_void;
@@ -34,6 +37,10 @@ struct Pair {
     append_rows: i32,
     unavailable: bool,
     readers: Vec<Reader>,
+    #[cfg(feature = "completion-test-probe")]
+    owned_reader: Option<owned_reader::ReaderSeal>,
+    #[cfg(feature = "completion-test-probe")]
+    geometry: [usize; 3],
 }
 
 struct Lease {
@@ -183,6 +190,10 @@ unsafe fn open_pair(binding: *const Binding, out: *mut *mut c_void) -> i32 {
         append_rows: binding.append_rows,
         unavailable: false,
         readers: readers.to_vec(),
+        #[cfg(feature = "completion-test-probe")]
+        owned_reader: None,
+        #[cfg(feature = "completion-test-probe")]
+        geometry: [binding.heads, binding.capacity, binding.width].map(|n| n as usize),
     }))
     .cast();
     1
@@ -218,6 +229,10 @@ unsafe extern "C" fn append(
     };
     if pair.unavailable || pair.thread != thread::current().id() {
         return 2;
+    }
+    #[cfg(feature = "completion-test-probe")]
+    if pair.owned_reader.as_ref().is_some_and(|reader| reader.pending) {
+        return 0;
     }
     let preflight = catch_unwind(|| unsafe {
         let api = api.as_ref().ok_or("missing host ORT API")?;
@@ -257,7 +272,13 @@ unsafe extern "C" fn append(
         ))
     });
     match result {
-        Ok(Ok(status @ (0 | 1))) => status,
+        Ok(Ok(status @ (0 | 1))) => {
+            #[cfg(feature = "completion-test-probe")]
+            if let Some(reader) = &mut pair.owned_reader {
+                reader.pending = status == 1;
+            }
+            status
+        }
         Ok(Err(error)) => {
             log::error!(
                 "MLX resident KV could not prove completion of the compiled updates: {error}; restart before reusing these plans"
@@ -289,6 +310,10 @@ unsafe extern "C" fn acquire(
     if pair.unavailable || pair.thread != thread::current().id() {
         return 1;
     }
+    #[cfg(feature = "completion-test-probe")]
+    if pair.owned_reader.is_some() {
+        return 1;
+    }
     let Some(reader) = pair
         .readers
         .iter()
@@ -300,6 +325,7 @@ unsafe extern "C" fn acquire(
     if unsafe { nxrt_mlx_fp16_prefix_acquire(pair.raw, rows, native.as_mut_ptr()) } != 0 {
         return 1;
     }
+
     for ((out, raw), input) in out
         .iter_mut()
         .zip(native)

@@ -452,6 +452,21 @@ pub fn translate(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxEr
     r
 }
 
+#[cfg(all(feature = "completion-test-probe", feature = "resident-kv", nxrt_resources))]
+pub(crate) fn translate_sealed_reader_node(
+    ctx: &mut TranslationContext,
+    node: &NodeDesc,
+) -> Result<(), MlxError> {
+    if !matches!(node.op_type.as_str(), "Cast" | "Attention") {
+        return Err("sealed prefix reader can lower only the audited Casts and Attention".into());
+    }
+    let entry = registry()
+        .find_entry(&node.domain, &node.op_type, node.since_version)
+        .ok_or("audited prefix reader operator has no registered lowering")?;
+    // The trace adapter can evaluate each node before the explicit receipt boundary.
+    (entry.handler)(ctx, node)
+}
+
 /// The claim decision for `node`, WITH its reason on decline. `Ok(())` = MLX can translate it
 /// exactly; `Err(reason)` = it falls back to CPU, and `reason` explains why (either "no registry
 /// entry for this (domain, op, opset)" or the colocated message the matching claim predicate

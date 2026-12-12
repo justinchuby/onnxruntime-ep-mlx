@@ -156,6 +156,15 @@ pub(crate) unsafe fn with_live_plan<R>(
     info: *const ort::OrtNodeComputeInfo,
     inspect: impl FnOnce(&Plan) -> R,
 ) -> Result<R, String> {
+    let owner = unsafe { live_plan_owner(info) }?;
+    let plan = owner.plan.try_lock().map_err(|_| "MLX semantic query: compiled plan is busy or poisoned; query only after Compile and before execution".to_string())?;
+    Ok(inspect(&plan))
+}
+
+#[cfg(any(nxrt_resources, test))]
+unsafe fn live_plan_owner<'a>(
+    info: *const ort::OrtNodeComputeInfo,
+) -> Result<&'a SubgraphComputeInfo, String> {
     let base = unsafe { info.as_ref() }.ok_or_else(|| "MLX semantic query: compute info is null; pass the live result of this plugin's Compile callback".to_string())?;
     type Compute = unsafe extern "C" fn(
         *mut ort::OrtNodeComputeInfo,
@@ -170,9 +179,30 @@ pub(crate) unsafe fn with_live_plan<R>(
     }
     // SAFETY: the host supplies a live Compile result. The callback check rejects
     // other providers before interpreting our repr(C) owner following its base.
-    let owner = unsafe { &*info.cast::<SubgraphComputeInfo>() };
-    let plan = owner.plan.try_lock().map_err(|_| "MLX semantic query: compiled plan is busy or poisoned; query only after Compile and before execution".to_string())?;
-    Ok(inspect(&plan))
+    Ok(unsafe { &*info.cast::<SubgraphComputeInfo>() })
+}
+
+#[cfg(all(feature = "completion-test-probe", feature = "resident-kv", nxrt_resources))]
+pub(crate) unsafe fn with_scoped_owned_reader<R>(
+    info: *const ort::OrtNodeComputeInfo,
+    context: *mut ort::OrtKernelContext,
+    run: impl FnOnce(&mut Plan, *const ort::OrtApi, &crate::resources::OperationResources) -> Result<R, String>,
+) -> Result<R, String> {
+    let owner = unsafe { live_plan_owner(info) }?;
+    let _gate = owner.run_gate.enter()?;
+    let resources = unsafe { crate::resources::OperationResources::from_context(&owner.host, context) }?;
+    if !resources.has_native_scopes() {
+        return Err("owned prefix reader requires a funded Native Step arena".into());
+    }
+    let mut plan = owner.plan.try_lock().map_err(|_| "MLX owned prefix reader plan is busy or poisoned")?;
+    resources.with_scope(crate::resources::Class::Step, || run(&mut plan, owner.ort_api, &resources))
+}
+
+#[cfg(all(feature = "completion-test-probe", feature = "resident-kv", nxrt_resources))]
+pub(crate) unsafe fn quarantine_scoped_owned_reader(info: *const ort::OrtNodeComputeInfo) {
+    if let Ok(owner) = unsafe { live_plan_owner(info) } {
+        owner.run_gate.invalidate_completion();
+    }
 }
 
 /// Cold Host write-range declaration for the live compiled partition.

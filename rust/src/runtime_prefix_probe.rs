@@ -39,11 +39,34 @@ fn static_shape(snapshot: &OrtGraphSnapshot, name: &str, dtype: DataType) -> Opt
         .collect()
 }
 
-pub(crate) fn prove(plan: &Plan, snapshot: &OrtGraphSnapshot) -> bool {
-    prove_profile(plan, snapshot).is_some()
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OwnedReaderProfile {
+    pub(crate) key: usize,
+    pub(crate) value: usize,
+    pub(crate) mask: usize,
+    pub(crate) query: usize,
+    pub(crate) end: usize,
+    pub(crate) heads: usize,
+    pub(crate) capacity: usize,
+    pub(crate) width: usize,
+    pub(crate) query_heads: usize,
 }
 
-fn prove_profile(plan: &Plan, snapshot: &OrtGraphSnapshot) -> Option<()> {
+pub(crate) fn prove(
+    plan: &Plan,
+    snapshot: &OrtGraphSnapshot,
+) -> (bool, Option<OwnedReaderProfile>) {
+    (
+        prove_profile(plan, snapshot, DataType::Bool).is_some(),
+        prove_profile(plan, snapshot, DataType::Uint8),
+    )
+}
+
+fn prove_profile(
+    plan: &Plan,
+    snapshot: &OrtGraphSnapshot,
+    visibility: DataType,
+) -> Option<OwnedReaderProfile> {
     let scope = &plan.nodes;
     if scope.len() != 7
         || plan.has_cross_run_attention_state()
@@ -102,11 +125,15 @@ fn prove_profile(plan: &Plan, snapshot: &OrtGraphSnapshot) -> Option<()> {
     let mut data_slots = HashSet::from([query.ctx_index]);
     let mut end_port = None;
     let mut geometry = None;
-    for (operand, src_dtype, dst_dtype, axis) in [
+    let mut ports = [0; 3];
+    for (index, (operand, src_dtype, dst_dtype, axis)) in [
         (key, DataType::Float16, DataType::Float32, 2),
         (value, DataType::Float16, DataType::Float32, 2),
-        (mask, DataType::Bool, DataType::Bool, 3),
-    ] {
+        (mask, visibility, DataType::Bool, 3),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let cast = private(operand, "Cast", dst_dtype)?;
         let [cast_input] = cast.inputs.as_slice() else {
             return None;
@@ -136,6 +163,7 @@ fn prove_profile(plan: &Plan, snapshot: &OrtGraphSnapshot) -> Option<()> {
         {
             return None;
         }
+        ports[index] = data.ctx_index;
         let shape = static_shape(snapshot, &data.name, src_dtype)?;
         match shape.as_slice() {
             [1, heads, capacity, head_width]
@@ -152,7 +180,32 @@ fn prove_profile(plan: &Plan, snapshot: &OrtGraphSnapshot) -> Option<()> {
             _ => return None,
         }
     }
-    (!data_slots.contains(&end_port?.1)).then_some(())
+    let [key, value, mask] = ports;
+    let (_, end) = end_port?;
+    let (heads, capacity) = geometry?;
+    (!data_slots.contains(&end)).then_some(OwnedReaderProfile {
+        key,
+        value,
+        mask,
+        query: query.ctx_index,
+        end,
+        heads,
+        capacity,
+        width: *width,
+        query_heads: *query_heads,
+    })
+}
+
+/// Cold test-only probe; does not grant permission to access a resident pair.
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn nxrt_mlx_probe_owned_prefix_reader_v1(
+    info: *const ort::OrtNodeComputeInfo,
+) -> i32 {
+    std::panic::catch_unwind(|| unsafe {
+        crate::runtime::with_live_plan(info, |plan| i32::from(plan.owned_reader_profile.is_some()))
+            .unwrap_or(-1)
+    })
+    .unwrap_or(-1)
 }
 
 /// Diagnostic only. `info` must be the live callback owner from this library.

@@ -98,7 +98,8 @@ pub(crate) unsafe fn build_plan(
     }
     #[cfg(all(feature = "completion-test-probe", nxrt_resources))]
     {
-        plan.runtime_prefix_probe = crate::runtime_prefix_probe::prove(&plan, &snapshot);
+        (plan.runtime_prefix_probe, plan.owned_reader_profile) =
+            crate::runtime_prefix_probe::prove(&plan, &snapshot);
     }
     Ok(plan)
 }

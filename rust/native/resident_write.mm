@@ -502,6 +502,20 @@ extern "C" int nxrt_mlx_fp16_prefix_acquire(void* raw, int32_t rows, void** out)
     return 0;
   } catch (...) { return 1; }
 }
+
+#if defined(NXRT_MLX_RESIDENT_WRITE_TEST) && defined(NXRT_MLX_RESIDENT_KV)
+// No externally supplied end. This is a committed-only view of each original
+// allocation, equivalent to Slice(0, end) before exposing the array to Cast.
+extern "C" int32_t nxrt_mlx_fp16_prefix_acquire_current(void* raw, void** out) noexcept {
+  const auto& pair = *static_cast<PrefixPair*>(raw);
+  return nxrt_mlx_fp16_prefix_acquire(raw, pair.committed, out) == 0 ? pair.committed : 0;
+}
+
+extern "C" bool nxrt_mlx_fp16_prefix_can_seal(void* raw) noexcept {
+  const auto& pair = *static_cast<PrefixPair*>(raw);
+  return pair.available() && pair.committed == 0;
+}
+#endif
 #endif
 
 #ifdef NXRT_MLX_RESIDENT_WRITE_TEST
