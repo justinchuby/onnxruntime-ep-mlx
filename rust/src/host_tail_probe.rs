@@ -26,7 +26,9 @@ pub(crate) const MAX_DRAFT_ROWS: i32 = 2;
 #[cfg(nxrt_resources)]
 mod canonical {
     use super::*;
-    use onnx_runtime_ir::{Dim, Graph, ValueId};
+    use onnx_runtime_ir::Dim;
+    #[cfg(feature = "retained-kv-tail")]
+    use onnx_runtime_ir::{Graph, ValueId};
 
     pub(crate) struct Proof {
         inputs: Vec<(usize, String, u32, Vec<Dim>)>,
@@ -48,6 +50,7 @@ mod canonical {
     }
 
     impl Proof {
+        #[cfg(feature = "retained-kv-tail")]
         pub(crate) fn compile(
             split: &SplitPlan,
             nodes: &[NodeDesc],
@@ -314,7 +317,7 @@ pub(crate) use canonical::Proof as CanonicalProof;
 
 const HALF: u32 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
 const FLOAT: u32 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
-#[cfg(test)]
+#[cfg(all(test, feature = "compact-tail-test-probe"))]
 const BOOL: u32 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL;
 const I32: u32 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32;
 const I64: u32 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
@@ -323,11 +326,13 @@ const I64: u32 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_IN
 #[derive(Clone, Copy)]
 enum ExactFault {
     None = 0,
+    #[cfg(feature = "compact-tail-test-probe")]
     AfterCommit = 1,
+    #[cfg(feature = "compact-tail-test-probe")]
     LostReceipt = 2,
 }
 
-#[cfg(nxrt_resources)]
+#[cfg(all(nxrt_resources, feature = "compact-tail-test-probe"))]
 impl ExactFault {
     fn requested() -> Option<Self> {
         match std::env::var("NXRT_STAGED_KV_TAIL_EXACT_METAL_PROBE").as_deref() {
@@ -667,7 +672,7 @@ impl SplitAttention {
         let mut output = vec![0.0_f32; ctx.size_of(q)];
         let mut error = [0; 1024];
         unsafe extern "C" {
-            fn nxrt_mlx_exact_tail_probe(
+            fn nxrt_mlx_exact_retained_tail(
                 inputs: *const mlx::mlx_array,
                 body: *const std::ffi::c_char,
                 base: i32,
@@ -684,7 +689,7 @@ impl SplitAttention {
         let status = {
             let _submit = crate::trace::tracer().phase("test_staged_kv_tail_exact_submit");
             unsafe {
-                nxrt_mlx_exact_tail_probe(
+                nxrt_mlx_exact_retained_tail(
                     inputs.as_ptr(),
                     body.as_ptr().cast(),
                     base,
@@ -913,8 +918,11 @@ impl SplitPlan {
         #[cfg(not(nxrt_resources))]
         let checked_outputs = None;
         #[cfg(nxrt_resources)]
-        let exact = ExactFault::requested()
-            .or_else(|| call.canonical.map(|_| ExactFault::None))
+        let fault = call.canonical.map(|_| ExactFault::None);
+        #[cfg(all(nxrt_resources, feature = "compact-tail-test-probe"))]
+        let fault = ExactFault::requested().or(fault);
+        #[cfg(nxrt_resources)]
+        let exact = fault
             .map(|fault| {
                 let histories = self
                     .attention
@@ -1235,7 +1243,7 @@ impl Host {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compact-tail-test-probe"))]
 mod tests {
     use super::*;
     use std::ffi::{CStr, CString, c_char};

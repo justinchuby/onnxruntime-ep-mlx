@@ -109,11 +109,11 @@ struct SubgraphComputeInfo {
     // boundary explicit at the Plan owner and protects teardown assumptions.
     plan: Mutex<Plan>,
     host_aliases: Vec<crate::host_alias::Binding>,
-    #[cfg(feature = "compact-tail-test-probe")]
+    #[cfg(compact_tail)]
     split_attention: Option<crate::host_tail_probe::SplitPlan>,
-    #[cfg(all(feature = "compact-tail-test-probe", nxrt_resources))]
+    #[cfg(all(feature = "retained-kv-tail", nxrt_resources))]
     canonical_tail: Option<crate::host_tail_probe::CanonicalProof>,
-    #[cfg(feature = "compact-tail-test-probe")]
+    #[cfg(compact_tail)]
     bound_tail_extent: std::sync::OnceLock<(crate::host_tail_probe::BoundExtent, bool)>,
 }
 
@@ -123,7 +123,7 @@ impl SubgraphComputeInfo {
         host: crate::resources::HostApis,
         plan: Plan,
     ) -> *mut SubgraphComputeInfo {
-        #[cfg(all(feature = "compact-tail-test-probe", nxrt_resources))]
+        #[cfg(all(feature = "retained-kv-tail", nxrt_resources))]
         let (canonical_tail, plan) = {
             let mut plan = plan;
             (plan.canonical_tail.take(), plan)
@@ -148,13 +148,13 @@ impl SubgraphComputeInfo {
             } else {
                 Vec::new()
             },
-            #[cfg(feature = "compact-tail-test-probe")]
+            #[cfg(compact_tail)]
             split_attention: (!plan.requires_cpu_stream)
                 .then(|| crate::host_tail_probe::SplitPlan::recognize(&plan.nodes))
                 .flatten(),
-            #[cfg(all(feature = "compact-tail-test-probe", nxrt_resources))]
+            #[cfg(all(feature = "retained-kv-tail", nxrt_resources))]
             canonical_tail,
-            #[cfg(feature = "compact-tail-test-probe")]
+            #[cfg(compact_tail)]
             bound_tail_extent: Default::default(),
             plan: Mutex::new(plan),
         }))
@@ -201,7 +201,7 @@ unsafe extern "C" fn nxrt_test_query_staged_kv_tail_v1(
     query_tail(info, input, output, positions, extent, false)
 }
 
-#[cfg(all(feature = "compact-tail-test-probe", nxrt_resources))]
+#[cfg(all(feature = "retained-kv-tail", nxrt_resources))]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn nxrt_query_host_retained_kv_tail_v1(
     info: *const ort::OrtNodeComputeInfo,
@@ -213,7 +213,7 @@ unsafe extern "C" fn nxrt_query_host_retained_kv_tail_v1(
     query_tail(info, input, output, positions, extent, true)
 }
 
-#[cfg(feature = "compact-tail-test-probe")]
+#[cfg(compact_tail)]
 fn query_tail(
     info: *const ort::OrtNodeComputeInfo,
     input: *const std::ffi::c_char,
@@ -248,7 +248,7 @@ fn query_tail(
         {
             return 0;
         }
-        #[cfg(nxrt_resources)]
+        #[cfg(all(feature = "retained-kv-tail", nxrt_resources))]
         if canonical && owner.canonical_tail.is_none() {
             return 0;
         }
@@ -523,7 +523,7 @@ unsafe fn compute_body(
         let info = &*(state as *const SubgraphComputeInfo);
         let api = &*info.ort_api;
         let mut plan = info.plan.lock().unwrap_or_else(|error| error.into_inner());
-        #[cfg(feature = "compact-tail-test-probe")]
+        #[cfg(compact_tail)]
         if let (Some(split), Some(&(extent, retained))) =
             (&info.split_attention, info.bound_tail_extent.get())
         {
@@ -539,17 +539,19 @@ unsafe fn compute_body(
                 stream,
                 resources,
                 extent,
-                #[cfg(nxrt_resources)]
+                #[cfg(all(feature = "retained-kv-tail", nxrt_resources))]
                 canonical: if retained {
                     info.canonical_tail.as_ref()
                 } else {
                     None
                 },
+                #[cfg(all(not(feature = "retained-kv-tail"), nxrt_resources))]
+                canonical: None,
                 #[cfg(nxrt_resources)]
                 exact_completion_unproven: std::cell::Cell::new(false),
             };
             let result = split.try_run(&mut plan, &call);
-            #[cfg(not(nxrt_resources))]
+            #[cfg(not(all(feature = "retained-kv-tail", nxrt_resources)))]
             let _ = retained;
             #[cfg(nxrt_resources)]
             if call.exact_completion_unproven.get() {

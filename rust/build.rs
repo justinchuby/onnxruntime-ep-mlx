@@ -153,11 +153,24 @@ fn main() {
             .compile("nxrt_mlx_completion_probe");
     }
 
-    if env::var_os("CARGO_FEATURE_COMPACT_TAIL_TEST_PROBE").is_some()
-        && env::var_os("NXRT_RESOURCE_INCLUDE_DIR").is_some()
-    {
+    let tail_test = env::var_os("CARGO_FEATURE_COMPACT_TAIL_TEST_PROBE").is_some();
+    let retained_tail = env::var_os("CARGO_FEATURE_RETAINED_KV_TAIL").is_some();
+    let has_resources = env::var_os("NXRT_RESOURCE_INCLUDE_DIR").is_some();
+    assert!(
+        !retained_tail || has_resources,
+        "retained-kv-tail requires the nxrt input backing SDK"
+    );
+    println!("cargo:rustc-check-cfg=cfg(compact_tail)");
+    if tail_test || retained_tail {
+        println!("cargo:rustc-cfg=compact_tail");
+    }
+    if (tail_test || retained_tail) && has_resources {
         println!("cargo:rerun-if-changed=native/exact_tail_probe.mm");
-        cc::Build::new()
+        let mut build = cc::Build::new();
+        if tail_test {
+            build.define("NXRT_COMPACT_TAIL_TEST_PROBE", None);
+        }
+        build
             .cpp(true)
             .file("native/exact_tail_probe.mm")
             .include(format!("{mlx}/include"))
@@ -165,7 +178,7 @@ fn main() {
             .flag("-std=c++20")
             .flag("-fobjc-arc")
             .flag("-fobjc-arc-exceptions")
-            .compile("nxrt_mlx_exact_tail_probe");
+            .compile("nxrt_mlx_exact_retained_tail");
     }
 
     // EP-local MLX C++ primitives (src/*.cpp). They link against the same libmlx.

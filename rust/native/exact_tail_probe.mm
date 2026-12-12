@@ -59,7 +59,7 @@ kernel void exact_tail(device const float* q [[buffer(0)]],
 }
 }
 
-extern "C" int nxrt_mlx_exact_tail_probe(
+extern "C" int nxrt_mlx_exact_retained_tail(
     const mlx_array* handles, const char* body, int base, float scale,
     int fault, float* output, size_t output_count,
     char* error, size_t error_capacity) noexcept {
@@ -155,6 +155,7 @@ extern "C" int nxrt_mlx_exact_tail_probe(
       [encoder endEncoding];
       may_have_submitted = true;
       [command commit];
+#ifdef NXRT_COMPACT_TAIL_TEST_PROBE
       if (fault == 2) {
         // A genuine submit, then lose the receipt: do not wait or read status.
         if (error_capacity) std::snprintf(error, error_capacity,
@@ -163,6 +164,9 @@ extern "C" int nxrt_mlx_exact_tail_probe(
         return 2;
       }
       if (fault == 1) throw std::runtime_error("injected exact retained-tail failure after Metal commit");
+#else
+      (void)fault;
+#endif
       [command waitUntilCompleted];
       if (command.status != MTLCommandBufferStatusCompleted) {
         throw std::runtime_error(command.error ? command.error.localizedDescription.UTF8String

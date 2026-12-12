@@ -28,7 +28,7 @@ mod ep;
 mod factory;
 mod host_alias;
 mod host_bytes;
-#[cfg(feature = "compact-tail-test-probe")]
+#[cfg(compact_tail)]
 mod host_tail_probe;
 mod input_wrap;
 mod logging;

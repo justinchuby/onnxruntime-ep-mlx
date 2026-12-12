@@ -621,7 +621,7 @@ impl CompiledSubgraph {
 /// Persistent per-subgraph MLX state: the topo-ordered nodes plus the persistent cache of
 /// wrapped/repacked constant arrays (keyed by name, reused across runs — freed with the plan).
 pub struct Plan {
-    #[cfg(all(feature = "compact-tail-test-probe", nxrt_resources))]
+    #[cfg(all(feature = "retained-kv-tail", nxrt_resources))]
     pub(crate) canonical_tail: Option<crate::host_tail_probe::CanonicalProof>,
     pub(crate) immutable_inputs: crate::resources::ImmutableInputCache,
     /// One immutable mathematical fact per binding. Declared before `nodes`
@@ -934,7 +934,7 @@ impl Plan {
         });
         let widened_gemm_weights = widened_gemm_weights(&nodes);
         Plan {
-            #[cfg(all(feature = "compact-tail-test-probe", nxrt_resources))]
+            #[cfg(all(feature = "retained-kv-tail", nxrt_resources))]
             canonical_tail: None,
             nodes,
             cache: HashMap::new(),
@@ -1259,7 +1259,7 @@ pub struct TranslationContext<'a> {
     scatter_validation: Option<Vec<(mlxsys::mlx_array, i64)>>,
     patched_alias_outputs: HashSet<String>,
     borrowed_runtime_inputs: bool,
-    #[cfg(feature = "compact-tail-test-probe")]
+    #[cfg(compact_tail)]
     stage_compact_runtime_inputs: bool,
     pub(crate) host_alias_publication: crate::host_alias::Publication,
     /// True while translating inside the GENERAL compiled-subgraph closure trace. In this mode the
@@ -1321,7 +1321,7 @@ impl<'a> TranslationContext<'a> {
             scatter_validation: None,
             patched_alias_outputs: HashSet::new(),
             borrowed_runtime_inputs: false,
-            #[cfg(feature = "compact-tail-test-probe")]
+            #[cfg(compact_tail)]
             stage_compact_runtime_inputs: false,
             host_alias_publication: Default::default(),
             in_general_trace: false,
@@ -1545,30 +1545,30 @@ impl<'a> TranslationContext<'a> {
         raw
     }
 
-    #[cfg(feature = "compact-tail-test-probe")]
+    #[cfg(compact_tail)]
     pub(crate) fn quarantine_staged_arrays(&mut self) {
         // An unjoined command may still reference these provider-owned buffers.
         std::mem::forget(std::mem::take(&mut self.arena));
         std::mem::forget(std::mem::take(&mut self.input_arena));
     }
 
-    #[cfg(feature = "compact-tail-test-probe")]
+    #[cfg(compact_tail)]
     pub(crate) fn stage_compact_runtime_inputs(&mut self) {
         self.stage_compact_runtime_inputs = true;
     }
 
     fn requires_staged_backing(&self) -> bool {
-        #[cfg(feature = "compact-tail-test-probe")]
+        #[cfg(compact_tail)]
         {
             self.stage_compact_runtime_inputs
         }
-        #[cfg(not(feature = "compact-tail-test-probe"))]
+        #[cfg(not(compact_tail))]
         {
             false
         }
     }
 
-    #[cfg(feature = "compact-tail-test-probe")]
+    #[cfg(compact_tail)]
     pub(crate) fn require_functional_compact_outputs(&self) -> Result<(), MlxError> {
         if self.borrowed_runtime_inputs
             || !self.input_writebacks.is_empty()
@@ -1891,7 +1891,7 @@ impl<'a> TranslationContext<'a> {
         rows: &[usize],
         output: Option<&OutRef>,
     ) -> Result<mlxsys::mlx_array, MlxError> {
-        #[cfg(feature = "compact-tail-test-probe")]
+        #[cfg(compact_tail)]
         if self.stage_compact_runtime_inputs {
             return Err("MLX compact tail: runtime input writeback is unsupported; use ordinary full outputs".into());
         }
@@ -1962,7 +1962,7 @@ impl<'a> TranslationContext<'a> {
         rows: &[usize],
         output: Option<&OutRef>,
     ) -> Result<mlxsys::mlx_array, MlxError> {
-        #[cfg(feature = "compact-tail-test-probe")]
+        #[cfg(compact_tail)]
         if self.stage_compact_runtime_inputs {
             return Err("MLX compact tail: runtime input patching is unsupported; use ordinary full outputs".into());
         }
@@ -2157,7 +2157,7 @@ impl<'a> TranslationContext<'a> {
                     .iter()
                     .map(|&d| dim_i32(d))
                     .collect::<Result<_, _>>()?;
-                #[cfg(feature = "compact-tail-test-probe")]
+                #[cfg(compact_tail)]
                 if self.stage_compact_runtime_inputs && !r.constant {
                     let array = Array::from_data(data, &ishape, mlx_dtype_from_onnx(dtype));
                     let raw = self.keep_input(array);

@@ -107,9 +107,11 @@ partition with two exclusive FP32 casts feeding a single masked Attention.
 The fixture provides bound-output extents, checks the exact requested output
 shapes, and compares compact execution with the normal full-output path.
 The private prototype copies the retained prefix into provider-owned staging.
-With that same nondefault feature, `NXRT_MLX_CANONICAL_RETAINED_TAIL=1`
-allows negotiation of `nxrt_query_host_retained_kv_tail_v1` on a narrower
-compiled Host partition. The Q/K/V and ordinary result row extents must follow
+Separately, build with `--features retained-kv-tail` against the nxrt input
+backing SDK and set `NXRT_MLX_CANONICAL_RETAINED_TAIL=1` to opt into
+`nxrt_query_host_retained_kv_tail_v1` on a narrower compiled Host partition.
+This feature alone exports no probe entry points and ignores fault injection
+settings. The Q/K/V and ordinary result row extents must follow
 the same draft symbol as positions. The boolean mask must compare a compile-owned
 enumeration of key slots with those positions, not consume caller mask values.
 Compute checks the exact geometry and contiguous positions before evaluation,

@@ -789,7 +789,7 @@ impl MlxTracer {
         }
     }
 
-    #[cfg(feature = "compact-tail-test-probe")]
+    #[cfg(compact_tail)]
     pub(crate) fn record_exact_tail_read(
         &self,
         input: &str,
@@ -813,7 +813,7 @@ impl MlxTracer {
         );
     }
 
-    #[cfg(feature = "compact-tail-test-probe")]
+    #[cfg(compact_tail)]
     pub(crate) fn record_compact_tail_write(&self, output: &str, rows: i32, bytes: usize) {
         self.ctx.instant(
             "mlx.test_compact_tail_write",

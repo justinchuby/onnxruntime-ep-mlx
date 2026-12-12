@@ -317,7 +317,7 @@ pub(crate) fn semantic_state(node: &NodeDesc) -> SemanticState {
     }
 }
 
-#[cfg(feature = "compact-tail-test-probe")]
+#[cfg(compact_tail)]
 pub(crate) fn supports_staged_outputs(node: &NodeDesc) -> bool {
     matches!(
         lowering_state(node),
