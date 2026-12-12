@@ -138,6 +138,9 @@ pub enum SemanticState {
     #[default]
     Unknown = 0,
     Stateless = 1,
+    /// State is read from explicit inputs and returned as evaluator-owned values.
+    /// This audit covers staged lowering, not other execution routes or the ABI.
+    ExplicitStateOutputs,
 }
 
 /// One registry entry: match (domain, op_type) with since_version in [min_opset, max_opset].
@@ -308,6 +311,21 @@ pub fn compile_shape_safety(node: &NodeView) -> CompileShapeSafety {
 /// The actual versioned lowering's semantic declaration; absent/custom entries
 /// never inherit a provider-wide guarantee.
 pub(crate) fn semantic_state(node: &NodeDesc) -> SemanticState {
+    match lowering_state(node) {
+        SemanticState::ExplicitStateOutputs => SemanticState::Unknown,
+        state => state,
+    }
+}
+
+#[cfg(feature = "compact-tail-test-probe")]
+pub(crate) fn supports_staged_outputs(node: &NodeDesc) -> bool {
+    matches!(
+        lowering_state(node),
+        SemanticState::Stateless | SemanticState::ExplicitStateOutputs
+    )
+}
+
+fn lowering_state(node: &NodeDesc) -> SemanticState {
     let domain = if node.domain == "ai.onnx" {
         ""
     } else {

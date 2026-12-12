@@ -340,8 +340,7 @@ impl SplitPlan {
         for (i, node) in nodes.iter().enumerate() {
             if !skipped.contains(&i)
                 && !selected.contains(&i)
-                && crate::registry::semantic_state(node)
-                    != crate::registry::SemanticState::Stateless
+                && !crate::registry::supports_staged_outputs(node)
             {
                 log::debug!(
                     "staged KV tail: unaudited ordinary node {}::{} at position {i} prevents staging {writers} writers",
@@ -685,8 +684,8 @@ mod tests {
     }
 
     struct Fixture {
-        inputs: [Tensor; 7],
-        outputs: [Tensor; 3],
+        inputs: Vec<Tensor>,
+        outputs: Vec<Tensor>,
         extent: [i64; 2],
         requests: Vec<(usize, Vec<i64>)>,
         alias_second_output: bool,
@@ -714,7 +713,7 @@ mod tests {
             );
             let v = tensor(&k.shape, k.dtype, k.bytes.clone());
             Self {
-                inputs: [
+                inputs: vec![
                     tensor(
                         &[1, 2],
                         I64,
@@ -735,7 +734,7 @@ mod tests {
                         vec![1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
                     ),
                 ],
-                outputs: [
+                outputs: vec![
                     k,
                     v,
                     tensor(&[1, 4, 2, 64], FLOAT, vec![0xa7; 4 * 2 * 64 * 4]),
@@ -944,7 +943,7 @@ mod tests {
                 "bind disjoint Host outputs",
             ),
         ] {
-            let before = run.inputs.each_ref().map(|t| t.bytes.clone());
+            let before: Vec<_> = run.inputs.iter().map(|t| t.bytes.clone()).collect();
             let error = run.run(compiled_plan()).unwrap_err();
             assert!(error.contains(cause), "{error}");
             assert!(
@@ -952,6 +951,128 @@ mod tests {
                     .iter()
                     .all(|t| t.bytes.iter().all(|&b| b == 0xa7))
             );
+            for (tensor, expected) in run.inputs.iter().zip(before) {
+                assert_eq!(tensor.bytes, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_state_outputs_share_the_compact_publication_boundary() {
+        fn fixture(fail: bool) -> (Fixture, Plan) {
+            let mut run = Fixture::new(true);
+            let mut plan = compiled_plan();
+            let encode = |values: &[f32]| {
+                values
+                    .iter()
+                    .flat_map(|x| x.to_ne_bytes())
+                    .collect::<Vec<_>>()
+            };
+            let mut input = |name: &str, shape: &[i64], values: &[f32]| {
+                let port = TensorRef {
+                    name: name.into(),
+                    source: Src::CtxInput,
+                    ctx_index: run.inputs.len(),
+                    ..TensorRef::absent()
+                };
+                run.inputs.push(tensor(shape, FLOAT, encode(values)));
+                port
+            };
+            let mut conv = NodeDesc::new(
+                "CausalConvWithState".into(),
+                String::new(),
+                27,
+                plan.nodes[0].compile_shape_safety,
+            );
+            conv.inputs = vec![
+                input("conv_x", &[1, 1, 2], &[2., 3.]),
+                input("conv_weights", &[1, 1, 2], &[1., 1.]),
+                TensorRef::absent(),
+                input("conv_past", &[1, 1, 1], &[1.]),
+            ];
+            let mut scan = conv.clone();
+            scan.op_type = "LinearAttention".into();
+            scan.strings.insert("update_rule".into(), "linear".into());
+            for name in ["q_num_heads", "kv_num_heads"] {
+                scan.ints.insert(name.into(), 1);
+            }
+            scan.inputs = vec![
+                input("scan_q", &[1, 2, 1], &[1., 1.]),
+                input("scan_k", &[1, 2, 1], &[1., 1.]),
+                input("scan_v", &[1, 2, 1], &[2., 3.]),
+                input("scan_past", &[1, 1, 1, 1], &[4.]),
+            ];
+            let mut output = |name: &str, shape: &[i64], dtype| {
+                let out = OutRef {
+                    name: name.into(),
+                    external: true,
+                    ctx_index: run.outputs.len(),
+                    otype: FLOAT,
+                };
+                run.outputs.push(tensor(
+                    shape,
+                    dtype,
+                    vec![0xa7; shape.iter().product::<i64>() as usize * 4],
+                ));
+                out
+            };
+            conv.outputs = vec![
+                output("conv_y", &[1, 1, 2], FLOAT),
+                output("conv_present", &[1, 1, 1], FLOAT),
+            ];
+            scan.outputs = vec![
+                output("scan_y", &[1, 2, 1], FLOAT),
+                output(
+                    "scan_present",
+                    &[1, 1, 1, 1],
+                    if fail { I32 } else { FLOAT },
+                ),
+            ];
+            for node in [&conv, &scan] {
+                assert_eq!(
+                    crate::registry::semantic_state(node),
+                    crate::registry::SemanticState::Unknown
+                );
+            }
+            plan.nodes.extend([conv, scan]);
+            (run, Plan::new(std::mem::take(&mut plan.nodes)))
+        }
+
+        for fail in [false, true] {
+            let (mut run, plan) = fixture(fail);
+            let before: Vec<_> = run.inputs.iter().map(|t| t.bytes.clone()).collect();
+            let result = run.run(plan);
+            assert_eq!(
+                run.requests.iter().map(|r| r.0).collect::<Vec<_>>(),
+                (0..7).collect::<Vec<_>>()
+            );
+            if fail {
+                let error = result.unwrap_err();
+                assert!(
+                    error.contains("scan_present") && error.contains("wrong bound shape or dtype"),
+                    "{error}"
+                );
+                assert!(
+                    run.outputs
+                        .iter()
+                        .all(|t| t.bytes.iter().all(|&b| b == 0xa7))
+                );
+            } else {
+                result.unwrap();
+                run.assert_y();
+                for (tensor, expected) in
+                    run.outputs[3..]
+                        .iter()
+                        .zip([&[3., 5.][..], &[3.], &[6., 9.], &[9.]])
+                {
+                    let values: Vec<_> = tensor
+                        .bytes
+                        .chunks_exact(4)
+                        .map(|b| f32::from_ne_bytes(b.try_into().unwrap()))
+                        .collect();
+                    assert_eq!(values, expected);
+                }
+            }
             for (tensor, expected) in run.inputs.iter().zip(before) {
                 assert_eq!(tensor.bytes, expected);
             }

@@ -2013,7 +2013,7 @@ pub fn register(registry: &mut OpRegistry) {
     );
     registry.register_shape_keyed(
         OpRegistration {
-            semantic_state: crate::registry::SemanticState::Unknown,
+            semantic_state: crate::registry::SemanticState::ExplicitStateOutputs,
             domain: "",
             op_type: "CausalConvWithState",
             min_opset: 27,
@@ -2037,7 +2037,7 @@ pub fn register(registry: &mut OpRegistry) {
     );
     registry.register_shape_keyed(
         OpRegistration {
-            semantic_state: crate::registry::SemanticState::Unknown,
+            semantic_state: crate::registry::SemanticState::ExplicitStateOutputs,
             domain: "",
             op_type: "LinearAttention",
             min_opset: 27,
