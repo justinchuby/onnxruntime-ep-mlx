@@ -41,6 +41,15 @@ dylib with `onnxruntime_ep_mlx.library_path()`; for a standalone build, see
 For Rust hosts using **onnx-genai**, set `ONNX_GENAI_EP=metal` and
 `ONNX_GENAI_METAL_EP_LIB=/abs/path/libonnxruntime_mlx_ep.dylib`.
 
+The private SDK resident-write primitive accepts a completed dense result from
+the same-thread MLX Metal producer. It blits into a separate, exclusively owned
+Metal buffer, not an ORT device tensor or an MLX `Stored` array. Its receipt
+covers that command, allocation generation, and exact byte interval. Hosts
+cannot request this path yet: neither endpoint has a public shared ABI or
+compiled-partition admission. A future input binding must borrow the dedicated
+owner without exposing it through ordinary device array aliases or cached Host
+views, and a submission with unproven completion must keep the owner unavailable.
+
 ## Large-decoder partition metadata
 
 The EP infers residual layer boundaries from graph topology for decoders of

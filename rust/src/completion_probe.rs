@@ -10,6 +10,8 @@ use std::{
 };
 
 unsafe extern "C" {
+    #[cfg(test)]
+    fn nxrt_mlx_test_resident_write(error: *mut c_char, capacity: usize) -> i32;
     fn nxrt_mlx_probe_storage_contract(error: *mut c_char, capacity: usize) -> i32;
     fn nxrt_mlx_probe_create(mode: i32) -> *mut c_void;
     fn nxrt_mlx_probe_destroy(raw: *mut c_void);
@@ -26,6 +28,17 @@ unsafe extern "C" {
         capacity: usize,
     ) -> i32;
 }
+
+#[test]
+fn compiled_gpu_result_blits_to_a_dedicated_resident_owner() {
+    let mut error = [0; 256];
+    // SAFETY: The native test receives a live writable diagnostic buffer.
+    let status = unsafe { nxrt_mlx_test_resident_write(error.as_mut_ptr(), error.len()) };
+    // SAFETY: The buffer starts zeroed and the native test uses bounded snprintf.
+    let detail = unsafe { std::ffi::CStr::from_ptr(error.as_ptr()) };
+    assert_eq!(status, 0, "{}", detail.to_string_lossy());
+}
+
 struct Probe {
     raw: usize,
     mode: u32,

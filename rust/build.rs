@@ -93,6 +93,8 @@ fn main() {
         );
         println!("cargo:rerun-if-changed={}", allocator_header.display());
         println!("cargo:rerun-if-changed=native/arena.mm");
+        println!("cargo:rerun-if-changed=native/resident_write.h");
+        println!("cargo:rerun-if-changed=native/resident_write.mm");
         println!("cargo:rustc-cfg=nxrt_resources");
         ort_bindings = ort_bindings
             .clang_arg(format!("-I{}", include.display()))
@@ -101,16 +103,21 @@ fn main() {
             .allowlist_function("Nxrt.*")
             .allowlist_function("nxrt_.*")
             .allowlist_var("NXRT_.*");
-        cc::Build::new()
+        let mut native = cc::Build::new();
+        native
             .cpp(true)
             .file("native/arena.mm")
+            .file("native/resident_write.mm")
             .include(&include)
             .include(&ort_inc)
             .include(format!("{mlx}/include"))
             .flag("-std=c++20")
             .flag("-fobjc-arc")
-            .flag("-fobjc-arc-exceptions")
-            .compile("nxrt_mlx_native_arena");
+            .flag("-fobjc-arc-exceptions");
+        if env::var_os("CARGO_FEATURE_COMPLETION_TEST_PROBE").is_some() {
+            native.define("NXRT_MLX_RESIDENT_WRITE_TEST", None);
+        }
+        native.compile("nxrt_mlx_native_arena");
         println!("cargo:rustc-link-lib=framework=Foundation");
         println!("cargo:rustc-link-lib=framework=Metal");
     }
