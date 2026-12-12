@@ -6,7 +6,9 @@
 #include <mlx/mlx.h>
 #include <mlx/primitives.h>
 #include <mlx/backend/metal/device.h>
+#include <array>
 #include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <memory>
 #include <optional>
@@ -125,12 +127,79 @@ extern "C" int nxrt_mlx_probe_submit(void* raw, mlx_array input, mlx_stream stre
       mx::async_eval(output);
       control->output_donatable.store(output.is_donatable(), std::memory_order_release);
     }
+
     return 0;
   } catch (const std::exception& failure) {
     if (capacity) std::snprintf(error, capacity, "%s", failure.what());
     return 1;
   } catch (...) {
     if (capacity) std::snprintf(error, capacity, "completion probe failed after encoding");
+    return 1;
+  }
+}
+
+extern "C" int nxrt_mlx_probe_interval_receipts(char* error, size_t capacity) noexcept {
+  try {
+    auto device = MTLCreateSystemDefaultDevice();
+    auto queue = [device newCommandQueue];
+    auto gate = [device newSharedEvent];
+    constexpr std::array<uint32_t, 6> initial{91, 92, 93, 94, 95, 96};
+    constexpr std::array<uint32_t, 2> rows{17, 29};
+    auto source = [device newBufferWithBytes:rows.data() length:sizeof(rows)
+                                    options:MTLResourceStorageModeShared];
+    auto target = [device newBufferWithBytes:initial.data() length:sizeof(initial)
+                                    options:MTLResourceStorageModeShared];
+    if (!queue || !gate || !source || !target)
+      throw std::runtime_error("interval receipt fixture needs a Metal queue, event and shared buffers");
+
+    struct ReleaseGate {
+      id<MTLSharedEvent> event;
+      ~ReleaseGate() { event.signaledValue = 2; }
+    } release{gate};
+
+    auto submit = [&](size_t source_row, size_t target_row, uint64_t gate_value) {
+      auto receipt = [queue commandBuffer];
+      if (!receipt) throw std::runtime_error("cannot create the Metal write command buffer");
+      [receipt encodeWaitForEvent:gate value:gate_value];
+      auto blit = [receipt blitCommandEncoder];
+      if (!blit) throw std::runtime_error("cannot encode the Metal interval write");
+      [blit copyFromBuffer:source sourceOffset:source_row * sizeof(uint32_t)
+                  toBuffer:target destinationOffset:target_row * sizeof(uint32_t)
+                      size:sizeof(uint32_t)];
+      [blit endEncoding];
+      [receipt commit];
+      return receipt;
+    };
+    auto first = submit(0, 1, 1);
+    auto second = submit(1, 4, 2);
+
+    // This output has no dependency on the retained buffer's write queue.
+    auto unrelated = mx::add(mx::array(2.0f), mx::array(3.0f), mx::Device::gpu);
+    mx::eval(unrelated);
+    if (unrelated.item<float>() != 5.0f ||
+        first.status >= MTLCommandBufferStatusCompleted ||
+        second.status >= MTLCommandBufferStatusCompleted)
+      throw std::runtime_error("unrelated MLX readback must not certify the gated resident writes");
+
+    gate.signaledValue = 1;
+    [first waitUntilCompleted];
+    if (first.status != MTLCommandBufferStatusCompleted ||
+        second.status >= MTLCommandBufferStatusCompleted)
+      throw std::runtime_error("first receipt must complete only its own interval");
+    gate.signaledValue = 2;
+    [second waitUntilCompleted];
+    if (second.status != MTLCommandBufferStatusCompleted)
+      throw std::runtime_error("second interval write did not complete");
+
+    constexpr std::array<uint32_t, 6> expected{91, 17, 93, 94, 29, 96};
+    const auto* actual = static_cast<const uint32_t*>(target.contents);
+    for (size_t i = 0; i < expected.size(); ++i) {
+      if (actual[i] != expected[i])
+        throw std::runtime_error("resident write changed the wrong interval or a guard row");
+    }
+    return 0;
+  } catch (const std::exception& failure) {
+    if (capacity) std::snprintf(error, capacity, "%s", failure.what());
     return 1;
   }
 }
