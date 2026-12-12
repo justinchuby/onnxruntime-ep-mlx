@@ -310,12 +310,37 @@ impl InputWraps {
         dtype: mlxsys::mlx_dtype,
         resources: &crate::resources::OperationResources,
     ) -> Result<Option<(&Array, bool)>, String> {
+        self.registered_impl(index, data, shape, dtype, resources, false)
+    }
+
+    /// A certified Host alias can admit a retained owner on its first use.
+    /// Subsequent calls still recheck the exact owner and completion state.
+    pub(crate) fn registered_alias(
+        &mut self,
+        index: usize,
+        data: *const c_void,
+        shape: &[i32],
+        dtype: mlxsys::mlx_dtype,
+        resources: &crate::resources::OperationResources,
+    ) -> Result<Option<(&Array, bool)>, String> {
+        self.registered_impl(index, data, shape, dtype, resources, true)
+    }
+
+    fn registered_impl(
+        &mut self,
+        index: usize,
+        data: *const c_void,
+        shape: &[i32],
+        dtype: mlxsys::mlx_dtype,
+        resources: &crate::resources::OperationResources,
+        immediate: bool,
+    ) -> Result<Option<(&Array, bool)>, String> {
         if !resources.has_input_backing_api() {
             return Ok(None);
         }
         #[cfg(not(nxrt_resources))]
         {
-            let _ = (index, data, shape, dtype);
+            let _ = (index, data, shape, dtype, immediate);
             Ok(None)
         }
         #[cfg(nxrt_resources)]
@@ -347,8 +372,7 @@ impl InputWraps {
             };
             if !hit {
                 self.entries.remove(&index);
-                let repeat = self.repeated(index, ptr, bytes, shape, dtype);
-                if !repeat || bytes == 0 {
+                if bytes == 0 || (!immediate && !self.repeated(index, ptr, bytes, shape, dtype)) {
                     return Ok(None);
                 }
                 // Pointer/layout repetition controls only admission timing. The
@@ -356,6 +380,8 @@ impl InputWraps {
                 let Some(owner) = resources.retain_input_backing(index)? else {
                     return Ok(None);
                 };
+                let trace = crate::trace::tracer();
+                let _create = immediate.then(|| trace.phase("host_alias_metal_import_create"));
                 let array = owner.import(shape, dtype)?;
                 if array
                     .as_ref()

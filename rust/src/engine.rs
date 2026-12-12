@@ -1631,6 +1631,45 @@ impl<'a> TranslationContext<'a> {
         self.frozen_views.remove(&o.name);
     }
 
+    pub(crate) fn profile_host_alias_materialization(
+        &self,
+        output: &str,
+        phase: &'static str,
+        inputs: &[mlxsys::mlx_array],
+        result: mlxsys::mlx_array,
+    ) -> Result<(), MlxError> {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if self.host_alias_publication.outputs.is_empty()
+            || !*ENABLED.get_or_init(|| {
+                std::env::var_os("ONNXRUNTIME_EP_MLX_PROFILE_HOST_ALIAS_MATERIALIZATION").is_some()
+            })
+            || !self.host_alias_publication.outputs.contains_key(output)
+        {
+            return Ok(());
+        }
+        // Diagnostic only: separate dependency evaluation from the operation
+        // under measurement. The barriers change normal scheduling and fusion.
+        let mut dependencies = VectorArray::new();
+        for &input in inputs {
+            dependencies.append(input);
+        }
+        mlx::eval(&dependencies)?;
+        let mut outputs = VectorArray::new();
+        outputs.append(result);
+        let trace = crate::trace::tracer();
+        let start = std::time::Instant::now();
+        mlx::eval(&outputs)?;
+        let array = outputs.get(0);
+        trace.record_host_alias_materialization(
+            phase,
+            output,
+            (array.size() * array.itemsize()) as u64,
+            start,
+            start.elapsed(),
+        );
+        Ok(())
+    }
+
     fn boundary_array(
         &mut self,
         o: &OutRef,
@@ -2018,26 +2057,32 @@ impl<'a> TranslationContext<'a> {
                     .map(|&d| dim_i32(d))
                     .collect::<Result<_, _>>()?;
                 if self.host_alias_publication.inputs.contains(&r.ctx_index) {
-                    // Import only the original, registered allocation. The native
-                    // import attaches a non-donatable Data owner to the Metal buffer,
-                    // and the failure barrier can quarantine that same owner.
-                    #[cfg(nxrt_resources)]
-                    if let Some(owner) = self.resources.retain_input_backing(r.ctx_index)?
-                        && let Some(array) = owner.import(&ishape, mlx_dtype_from_onnx(dtype))?
+                    let trace = crate::trace::tracer();
                     {
-                        if array.data_bytes().cast::<std::ffi::c_void>() != data {
-                            return Err(format!(
-                                "MLX Host alias input '{}' imported a different backing address",
-                                r.name
-                            ));
+                        let started = trace.is_enabled().then(std::time::Instant::now);
+                        if let Some((array, created)) = self.plan.input_wraps.registered_alias(
+                            r.ctx_index,
+                            data,
+                            &ishape,
+                            mlx_dtype_from_onnx(dtype),
+                            self.resources,
+                        )? {
+                            if let Some(started) = started {
+                                trace.record_host_alias_import(
+                                    &r.name,
+                                    created,
+                                    started,
+                                    started.elapsed(),
+                                );
+                            }
+                            self.borrowed_runtime_inputs = true;
+                            let raw = array.as_raw();
+                            self.env.insert(r.name.clone(), raw);
+                            return Ok(raw);
                         }
-                        let raw = self.keep_input(array);
-                        self.env.insert(r.name.clone(), raw);
-                        return Ok(raw);
                     }
                     // Scoped pointers and unimportable layouts keep the owning
                     // protection path, even when the output can publish a delta.
-                    let trace = crate::trace::tracer();
                     let _copy = trace.phase("host_alias_copy_in");
                     let array = Array::from_data(data, &ishape, mlx_dtype_from_onnx(dtype));
                     trace.record_host_alias_copy_in(

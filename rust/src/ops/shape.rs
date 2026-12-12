@@ -506,6 +506,12 @@ fn scatter_elements_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(),
                 ctx,
                 &[("source", input), ("updates", updates), ("slot", slot)],
             )?;
+            ctx.profile_host_alias_materialization(
+                &n.outputs[0].name,
+                "host_alias_scatter_materialize",
+                &[input, updates, slot],
+                output,
+            )?;
             ctx.mark_fast("mlx_scatter_single_slot");
             ctx.bind(&n.outputs[0], output);
             return Ok(());

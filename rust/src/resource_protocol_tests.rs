@@ -478,6 +478,31 @@ fn removing_owner_at_the_same_address_evicts_the_native_cache_and_never_uses_vm_
     drop(wraps);
 }
 #[test]
+fn certified_alias_imports_immediately_and_refuses_a_removed_owner() {
+    let api = api();
+    let table = live_table();
+    let (mut live, released, bytes) = live_fixture(&api, &table);
+    let mut wraps = crate::input_wrap::InputWraps::default();
+    let dtype = mlx::mlx_dtype__MLX_FLOAT32;
+    let shape = [i32::try_from(bytes / 4).unwrap()];
+    let invoke = |wraps: &mut crate::input_wrap::InputWraps, live: &LiveInput| {
+        let resources = live_resources(&api, &table, live);
+        wraps
+            .registered_alias(0, live.info.base, &shape, dtype, &resources)
+            .unwrap()
+            .map(|(_, created)| created)
+    };
+    assert_eq!(invoke(&mut wraps, &live), Some(true));
+    assert_eq!(invoke(&mut wraps, &live), Some(false));
+    assert_eq!(live.mapping.retains.load(Ordering::SeqCst), 1);
+    assert_eq!(live.mapping.comparisons.load(Ordering::SeqCst), 1);
+    live.info.present = 0;
+    assert_eq!(invoke(&mut wraps, &live), None);
+    drop(live);
+    assert_eq!(released.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn unsupported_registered_extent_is_memoized_without_repeated_owner_retains() {
     let api = api();
     let table = live_table();

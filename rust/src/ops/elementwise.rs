@@ -70,6 +70,7 @@ fn softmax_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError
 
 fn cast_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
     let x = ctx.resolve(&n.inputs[0])?;
+    let source = ctx.dtype_of(x);
     let target = mlx_dtype_from_onnx(n.outputs[0].otype);
     let float_storage = |dt| {
         matches!(
@@ -80,7 +81,7 @@ fn cast_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
         )
     };
     let r = if !ctx.is_capturing()
-        && float_storage(ctx.dtype_of(x))
+        && float_storage(source)
         && float_storage(target)
         && ctx.size_of(x) >= 16384
         && let Some(origin) = ctx.frozen_key(&n.inputs[0])
@@ -91,6 +92,14 @@ fn cast_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
     } else {
         ctx.astype(x, target)?
     };
+    if source != target {
+        ctx.profile_host_alias_materialization(
+            &n.inputs[0].name,
+            "host_alias_cast_materialize",
+            &[x],
+            r,
+        )?;
+    }
     ctx.bind(&n.outputs[0], r);
     Ok(())
 }
