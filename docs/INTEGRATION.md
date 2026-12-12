@@ -50,15 +50,17 @@ compiled-partition admission. A future input binding must borrow the dedicated
 owner without exposing it through ordinary device array aliases or cached Host
 views, and a submission with unproven completion must keep the owner unavailable.
 
-With `completion-test-probe`, the optional `nxrt_mlx_onnx_roundtrip_fixture_v1`
+With `completion-test-probe`, the optional `nxrt_mlx_onnx_interval_set_fixture_v1`
 table lets a Native test pass a real compiled ONNX device output to the
-primitive without a Host copy. A subsequent invocation can borrow the exact
-committed interval as a non-donatable float32 Metal view. The lease pins the
-owner and excludes writers through the lifetime of the imported MLX storage.
-Pending or unproven receipts cannot mint leases. Only the final consumer
-output is read to Host as a test oracle. The table is absent from ordinary
-builds; it neither advertises graph admission nor accepts multi-head BNSH
-sequence slices, which need an atomic set of disjoint intervals.
+primitive without a Host copy. The float32 BNSH fixture derives a dense
+interval per batch/head for a partial sequence append. One Metal command
+contains the entire ordered list, and a subsequent invocation can borrow only
+that exact committed set as one strided, non-donatable Metal view. The lease
+pins the owner and excludes writers through the lifetime of the imported MLX
+storage. A pending or unproven receipt cannot mint leases; a bounding union
+or a subset does not match. Only the final consumer output is read to Host as
+a test oracle. The table is absent from ordinary builds and does not advertise
+graph admission.
 
 ## Large-decoder partition metadata
 

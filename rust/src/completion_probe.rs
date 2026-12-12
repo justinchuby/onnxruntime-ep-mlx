@@ -31,29 +31,40 @@ unsafe extern "C" {
 }
 
 #[repr(C)]
-struct WriteScope {
-    allocation: u64,
-    submission: u64,
+struct WriteInterval {
+    source: usize,
     start: usize,
-    end: usize,
+    bytes: usize,
 }
 
 unsafe extern "C" {
     fn nxrt_mlx_onnx_write_create(bytes: usize, generation: *mut u64) -> *mut c_void;
     fn nxrt_mlx_onnx_write_destroy(owner: *mut c_void);
-    fn nxrt_mlx_onnx_write_submit_array(
+    fn nxrt_mlx_onnx_write_submit_set(
         owner: *mut c_void,
         source: mlx::mlx_array,
-        start: usize,
-        bytes: usize,
+        intervals: *const WriteInterval,
+        count: usize,
         out: *mut *mut c_void,
     ) -> i32;
-    fn nxrt_mlx_onnx_write_scope(receipt: *mut c_void, out: *mut WriteScope);
+    fn nxrt_mlx_onnx_write_set_scope(
+        receipt: *mut c_void,
+        allocation: *mut u64,
+        submission: *mut u64,
+        intervals: *mut WriteInterval,
+        capacity: usize,
+    ) -> usize;
     fn nxrt_mlx_onnx_write_wait(receipt: *mut c_void) -> i32;
     fn nxrt_mlx_onnx_write_release(receipt: *mut c_void);
     fn nxrt_mlx_onnx_write_snapshot(owner: *mut c_void, out: *mut c_void, bytes: usize) -> i32;
     fn nxrt_mlx_onnx_write_gate(owner: *mut c_void, open: bool) -> i32;
-    fn nxrt_mlx_onnx_read_acquire(owner: *mut c_void, scope: *const WriteScope) -> *mut c_void;
+    fn nxrt_mlx_onnx_read_acquire_set(
+        owner: *mut c_void,
+        allocation: u64,
+        submission: u64,
+        intervals: *const WriteInterval,
+        count: usize,
+    ) -> *mut c_void;
     fn nxrt_mlx_onnx_read_release(lease: *mut c_void);
     fn nxrt_mlx_onnx_read_import(lease: *mut c_void, shape: *const i32, rank: usize)
     -> *mut c_void;
@@ -110,8 +121,8 @@ unsafe extern "C" fn submit_onnx_output(
     owner: *mut c_void,
     api: *const ort::OrtApi,
     value: *const ort::OrtValue,
-    start: usize,
-    bytes: usize,
+    intervals: *const WriteInterval,
+    count: usize,
     out: *mut *mut c_void,
 ) -> i32 {
     // Safety contract: the test host owns a live callback table, value, and
@@ -119,11 +130,11 @@ unsafe extern "C" fn submit_onnx_output(
     unsafe { out.write(std::ptr::null_mut()) };
     match std::panic::catch_unwind(|| unsafe {
         let source = crate::device::completed_fixture_output(&*api, value)?;
-        Ok::<_, String>(nxrt_mlx_onnx_write_submit_array(
+        Ok::<_, String>(nxrt_mlx_onnx_write_submit_set(
             owner,
             source.as_raw(),
-            start,
-            bytes,
+            intervals,
+            count,
             out,
         ))
     }) {
@@ -144,33 +155,35 @@ struct OnnxWriteApi {
         *mut c_void,
         *const ort::OrtApi,
         *const ort::OrtValue,
-        usize,
+        *const WriteInterval,
         usize,
         *mut *mut c_void,
     ) -> i32,
-    scope: unsafe extern "C" fn(*mut c_void, *mut WriteScope),
+    scope:
+        unsafe extern "C" fn(*mut c_void, *mut u64, *mut u64, *mut WriteInterval, usize) -> usize,
     wait: unsafe extern "C" fn(*mut c_void) -> i32,
     release: unsafe extern "C" fn(*mut c_void),
     snapshot: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> i32,
     gate: unsafe extern "C" fn(*mut c_void, bool) -> i32,
-    acquire_read: unsafe extern "C" fn(*mut c_void, *const WriteScope) -> *mut c_void,
+    acquire_read:
+        unsafe extern "C" fn(*mut c_void, u64, u64, *const WriteInterval, usize) -> *mut c_void,
     release_read: unsafe extern "C" fn(*mut c_void),
     bind_read: unsafe extern "C" fn(*const c_void, *mut c_void) -> i32,
     unbind_read: extern "C" fn(),
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn nxrt_mlx_onnx_roundtrip_fixture_v1() -> *const c_void {
+extern "C" fn nxrt_mlx_onnx_interval_set_fixture_v1() -> *const c_void {
     static API: OnnxWriteApi = OnnxWriteApi {
         create: nxrt_mlx_onnx_write_create,
         destroy: nxrt_mlx_onnx_write_destroy,
         submit: submit_onnx_output,
-        scope: nxrt_mlx_onnx_write_scope,
+        scope: nxrt_mlx_onnx_write_set_scope,
         wait: nxrt_mlx_onnx_write_wait,
         release: nxrt_mlx_onnx_write_release,
         snapshot: nxrt_mlx_onnx_write_snapshot,
         gate: nxrt_mlx_onnx_write_gate,
-        acquire_read: nxrt_mlx_onnx_read_acquire,
+        acquire_read: nxrt_mlx_onnx_read_acquire_set,
         release_read: nxrt_mlx_onnx_read_release,
         bind_read,
         unbind_read,
