@@ -1631,6 +1631,31 @@ impl<'a> TranslationContext<'a> {
         self.frozen_views.remove(&o.name);
     }
 
+    fn profiling_host_alias_materialization(&self) -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        !self.host_alias_publication.outputs.is_empty()
+            && *ENABLED.get_or_init(|| {
+                std::env::var_os("ONNXRUNTIME_EP_MLX_PROFILE_HOST_ALIAS_MATERIALIZATION").is_some()
+            })
+    }
+
+    pub(crate) fn eager_host_alias_profiling_region(&self, nodes: &[NodeDesc]) -> bool {
+        self.profiling_host_alias_materialization()
+            && nodes.iter().any(|node| match node.op_type.as_str() {
+                "ScatterElements" => node.outputs.first().is_some_and(|output| {
+                    self.host_alias_publication
+                        .outputs
+                        .contains_key(&output.name)
+                }),
+                "Cast" => node.inputs.first().is_some_and(|input| {
+                    self.host_alias_publication
+                        .outputs
+                        .contains_key(&input.name)
+                }),
+                _ => false,
+            })
+    }
+
     pub(crate) fn profile_host_alias_materialization(
         &self,
         output: &str,
@@ -1638,11 +1663,7 @@ impl<'a> TranslationContext<'a> {
         inputs: &[mlxsys::mlx_array],
         result: mlxsys::mlx_array,
     ) -> Result<(), MlxError> {
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if self.host_alias_publication.outputs.is_empty()
-            || !*ENABLED.get_or_init(|| {
-                std::env::var_os("ONNXRUNTIME_EP_MLX_PROFILE_HOST_ALIAS_MATERIALIZATION").is_some()
-            })
+        if !self.profiling_host_alias_materialization()
             || !self.host_alias_publication.outputs.contains_key(output)
         {
             return Ok(());
