@@ -151,10 +151,10 @@ fn is_device_tensor(api: &ort::OrtApi, value: *const ort::OrtValue) -> Result<bo
             == ort::OrtDeviceMemoryType_OrtDeviceMemoryType_DEFAULT)
 }
 
-fn metadata(
+fn tensor_geometry(
     api: &ort::OrtApi,
     value: *const ort::OrtValue,
-) -> Result<(*const c_void, Vec<i64>, u32, usize), MlxError> {
+) -> Result<(Vec<i64>, u32, usize), MlxError> {
     let (shape, dtype) = crate::engine::read_ort_tensor_metadata(api, value)?;
     let mut bytes = 0;
     check(
@@ -162,6 +162,14 @@ fn metadata(
         unsafe { (api.GetTensorSizeInBytes.unwrap())(value, &mut bytes) },
         "GetTensorSizeInBytes",
     )?;
+    Ok((shape, dtype, bytes))
+}
+
+fn metadata(
+    api: &ort::OrtApi,
+    value: *const ort::OrtValue,
+) -> Result<(*const c_void, Vec<i64>, u32, usize), MlxError> {
+    let (shape, dtype, bytes) = tensor_geometry(api, value)?;
     let mut data = ptr::null();
     check(
         api,
@@ -546,7 +554,7 @@ unsafe extern "C" fn copy_tensors(
                     let source = *sources.add(i);
                     let destination = *destinations.add(i);
                     let (data, shape, dtype, bytes) = metadata(api, source)?;
-                    let (dst, dst_shape, dst_dtype, dst_bytes) = metadata(api, destination)?;
+                    let (dst_shape, dst_dtype, dst_bytes) = tensor_geometry(api, destination)?;
                     if shape != dst_shape || dtype != dst_dtype || bytes != dst_bytes {
                         return Err(
                             "MLX device transfer requires matching shapes and dtypes".into()
@@ -554,6 +562,22 @@ unsafe extern "C" fn copy_tensors(
                     }
                     if let Some(array) = array(api, source)? {
                         if !assign(api, destination, &array)? {
+                            let mut dst = ptr::null_mut();
+                            if bytes > 0 {
+                                let get_data = api.GetTensorMutableData.ok_or(
+                                    "MLX device-to-host transfer requires ORT GetTensorMutableData; use a runtime exposing writable host destinations",
+                                )?;
+                                check(
+                                    api,
+                                    get_data(destination, &mut dst),
+                                    "GetTensorMutableData for MLX device-to-host destination",
+                                )?;
+                                if dst.is_null() {
+                                    return Err(format!(
+                                        "MLX device-to-host transfer has no writable destination for {bytes} bytes; provide an allocated host tensor"
+                                    ));
+                                }
+                            }
                             let tracer = crate::trace::tracer();
                             let mut arrays = VectorArray::new();
                             arrays.append(array.as_raw());
@@ -564,7 +588,7 @@ unsafe extern "C" fn copy_tensors(
                             }
                             let started = tracer.active().then(std::time::Instant::now);
                             if bytes > 0 {
-                                ptr::copy(array.data_bytes(), dst.cast_mut().cast(), bytes);
+                                ptr::copy(array.data_bytes(), dst.cast(), bytes);
                             }
                             if let Some(started) = started {
                                 tracer.record_copyout(None, false, bytes as u64, started.elapsed());
