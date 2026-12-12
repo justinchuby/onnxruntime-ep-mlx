@@ -93,14 +93,36 @@ fn tensor_scatter_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), M
     if circular && capacity == 0 && length > 0 {
         return Err("TensorScatter: circular cache capacity must be positive".to_string());
     }
+    if !circular
+        && indices
+            .iter()
+            .any(|&index| index < 0 || index > capacity - length)
+    {
+        return Err(
+            "TensorScatter: linear write index plus update length must fit in cache".to_string(),
+        );
+    }
+
+    // The host publication contract can describe one interval repeated for
+    // every batch/head slab. A distinct per-batch interval stays on full
+    // publication. The copy-out still requires exact past/present aliasing.
+    if shape.len() == 4
+        && axis == 2
+        && !circular
+        && length > 0
+        && ctx.host_shape_ops_enabled()
+        && !crate::device::enabled()
+        && n.inputs[0].source == Src::CtxInput
+        && matches!(n.inputs[2].source, Src::CtxInput | Src::Initializer)
+        && n.outputs[0].external
+        && let Some((&start, rest)) = indices.split_first()
+        && rest.iter().all(|&index| index == start)
+    {
+        ctx.record_kv_present(&n.outputs[0].name, start, length, n.inputs[0].ctx_index, 0);
+    }
+
     let mut output = past;
     for (batch, &index) in indices.iter().enumerate() {
-        if !circular && (index < 0 || index > capacity - length) {
-            return Err(
-                "TensorScatter: linear write index plus update length must fit in cache"
-                    .to_string(),
-            );
-        }
         if length == 0 {
             continue;
         }

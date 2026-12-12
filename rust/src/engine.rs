@@ -1230,6 +1230,7 @@ pub struct TranslationContext<'a> {
     scatter_validation: Option<Vec<(mlxsys::mlx_array, i64)>>,
     patched_alias_outputs: HashSet<String>,
     borrowed_runtime_inputs: bool,
+    pub(crate) host_alias_publication: crate::host_alias::Publication,
     /// True while translating inside the GENERAL compiled-subgraph closure trace. In this mode the
     /// dynamic inputs are shapeless tracer placeholders with no host data, so any mid-graph host eval
     /// (`contiguous_eval` — the host-computed Det/NonZero/Unique ops) is illegal and must fail the
@@ -1289,6 +1290,7 @@ impl<'a> TranslationContext<'a> {
             scatter_validation: None,
             patched_alias_outputs: HashSet::new(),
             borrowed_runtime_inputs: false,
+            host_alias_publication: Default::default(),
             in_general_trace: false,
             capture_deferral: None,
             compiled_kv_present: Vec::new(),
@@ -1629,6 +1631,66 @@ impl<'a> TranslationContext<'a> {
         self.frozen_views.remove(&o.name);
     }
 
+    fn profiling_host_alias_materialization(&self) -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        !self.host_alias_publication.outputs.is_empty()
+            && *ENABLED.get_or_init(|| {
+                std::env::var_os("ONNXRUNTIME_EP_MLX_PROFILE_HOST_ALIAS_MATERIALIZATION").is_some()
+            })
+    }
+
+    pub(crate) fn eager_host_alias_profiling_region(&self, nodes: &[NodeDesc]) -> bool {
+        self.profiling_host_alias_materialization()
+            && nodes.iter().any(|node| match node.op_type.as_str() {
+                "ScatterElements" => node.outputs.first().is_some_and(|output| {
+                    self.host_alias_publication
+                        .outputs
+                        .contains_key(&output.name)
+                }),
+                "Cast" => node.inputs.first().is_some_and(|input| {
+                    self.host_alias_publication
+                        .outputs
+                        .contains_key(&input.name)
+                }),
+                _ => false,
+            })
+    }
+
+    pub(crate) fn profile_host_alias_materialization(
+        &self,
+        output: &str,
+        phase: &'static str,
+        inputs: &[mlxsys::mlx_array],
+        result: mlxsys::mlx_array,
+    ) -> Result<(), MlxError> {
+        if !self.profiling_host_alias_materialization()
+            || !self.host_alias_publication.outputs.contains_key(output)
+        {
+            return Ok(());
+        }
+        // Diagnostic only: separate dependency evaluation from the operation
+        // under measurement. The barriers change normal scheduling and fusion.
+        let mut dependencies = VectorArray::new();
+        for &input in inputs {
+            dependencies.append(input);
+        }
+        mlx::eval(&dependencies)?;
+        let mut outputs = VectorArray::new();
+        outputs.append(result);
+        let trace = crate::trace::tracer();
+        let start = std::time::Instant::now();
+        mlx::eval(&outputs)?;
+        let array = outputs.get(0);
+        trace.record_host_alias_materialization(
+            phase,
+            output,
+            (array.size() * array.itemsize()) as u64,
+            start,
+            start.elapsed(),
+        );
+        Ok(())
+    }
+
     fn boundary_array(
         &mut self,
         o: &OutRef,
@@ -1757,6 +1819,11 @@ impl<'a> TranslationContext<'a> {
         rows: &[usize],
         output: Option<&OutRef>,
     ) -> Result<mlxsys::mlx_array, MlxError> {
+        if !self.host_alias_publication.outputs.is_empty() {
+            return Err(
+                "MLX Host alias requires writes to use the validated interval publication".into(),
+            );
+        }
         let a = self.contiguous(a)?;
         self.env.insert(input.name.clone(), a);
         self.frozen_views.remove(&input.name);
@@ -1819,6 +1886,11 @@ impl<'a> TranslationContext<'a> {
         rows: &[usize],
         output: Option<&OutRef>,
     ) -> Result<mlxsys::mlx_array, MlxError> {
+        if !self.host_alias_publication.outputs.is_empty() {
+            return Err(
+                "MLX Host alias requires writes to use the validated interval publication".into(),
+            );
+        }
         self.env.insert(input.name.clone(), updated);
         self.frozen_views.remove(&input.name);
         if input.source == Src::Intermediate {
@@ -2005,6 +2077,43 @@ impl<'a> TranslationContext<'a> {
                     .iter()
                     .map(|&d| dim_i32(d))
                     .collect::<Result<_, _>>()?;
+                if self.host_alias_publication.inputs.contains(&r.ctx_index) {
+                    let trace = crate::trace::tracer();
+                    {
+                        let started = trace.is_enabled().then(std::time::Instant::now);
+                        if let Some((array, created)) = self.plan.input_wraps.registered_alias(
+                            r.ctx_index,
+                            data,
+                            &ishape,
+                            mlx_dtype_from_onnx(dtype),
+                            self.resources,
+                        )? {
+                            if let Some(started) = started {
+                                trace.record_host_alias_import(
+                                    &r.name,
+                                    created,
+                                    started,
+                                    started.elapsed(),
+                                );
+                            }
+                            self.borrowed_runtime_inputs = true;
+                            let raw = array.as_raw();
+                            self.env.insert(r.name.clone(), raw);
+                            return Ok(raw);
+                        }
+                    }
+                    // Scoped pointers and unimportable layouts keep the owning
+                    // protection path, even when the output can publish a delta.
+                    let _copy = trace.phase("host_alias_copy_in");
+                    let array = Array::from_data(data, &ishape, mlx_dtype_from_onnx(dtype));
+                    trace.record_host_alias_copy_in(
+                        &r.name,
+                        (array.size() * array.itemsize()) as u64,
+                    );
+                    let raw = self.keep_input(array);
+                    self.env.insert(r.name.clone(), raw);
+                    return Ok(raw);
+                }
                 if let Some(imported) = self.resources.try_import_immutable_input(
                     r.ctx_index,
                     &ishape,
@@ -3350,7 +3459,8 @@ impl<'a> TranslationContext<'a> {
             if !(-width..width).contains(row) {
                 return Err(format!(
                     "ScatterElements: index {row} outside [-{width}, {}] for output '{}'",
-                    width - 1, output.name
+                    width - 1,
+                    output.name
                 ));
             }
             self.record_kv_present(&output.name, row.rem_euclid(width), 1, input.ctx_index, 0);
@@ -3692,6 +3802,13 @@ impl<'a> TranslationContext<'a> {
     }
 
     fn finish_boundary(&mut self, nodes: &[NodeDesc]) -> Result<(), MlxError> {
+        if !self.host_alias_publication.outputs.is_empty()
+            && (!self.input_writebacks.is_empty() || !self.patched_alias_outputs.is_empty())
+        {
+            return Err(
+                "MLX Host alias publication does not support another input writeback".into(),
+            );
+        }
         // Collect boundary outputs, cast each to its ORT output dtype BEFORE eval so copy-out is a
         // straight typed memcpy, then eval the whole graph in one shot.
         let mut outs = VectorArray::new();
@@ -3712,6 +3829,14 @@ impl<'a> TranslationContext<'a> {
                     ext.push(o.clone());
                 }
             }
+        }
+        if self
+            .host_alias_publication
+            .outputs
+            .keys()
+            .any(|name| !ext.iter().any(|out| out.name == *name))
+        {
+            return Err("MLX Host alias did not produce a certified cache output".into());
         }
         let mut writebacks = Vec::with_capacity(self.input_writebacks.len());
         for writeback in self.input_writebacks.drain(..) {
@@ -3821,6 +3946,10 @@ impl<'a> TranslationContext<'a> {
     /// Create the ORT output tensor with the MLX result shape and memcpy on unified memory. For a
     /// shared-buffer KV `present` output only the newly written rows are copied (delta write).
     fn copy_out(&self, o: &OutRef, a: mlxsys::mlx_array) -> Result<(), MlxError> {
+        if let Some(interval) = self.host_alias_publication.outputs.get(&o.name) {
+            let array = std::mem::ManuallyDrop::new(Array::from_raw(a));
+            return interval.publish(o, &array);
+        }
         let delta = self.kv_deltas.get(&o.name).copied();
         copy_out_raw_delta(self.ort_api, self.kctx, o, a, delta)
     }
@@ -3887,7 +4016,7 @@ pub(crate) fn read_ort_tensor_metadata(
     }
 }
 
-fn read_ort_tensor_raw(
+pub(crate) fn read_ort_tensor_raw(
     api: &ort::OrtApi,
     value: *const ort::OrtValue,
 ) -> Result<(*const c_void, Vec<i64>, ort::ONNXTensorElementDataType), MlxError> {
