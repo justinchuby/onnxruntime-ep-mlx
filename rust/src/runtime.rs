@@ -111,8 +111,10 @@ struct SubgraphComputeInfo {
     host_aliases: Vec<crate::host_alias::Binding>,
     #[cfg(feature = "compact-tail-test-probe")]
     split_attention: Option<crate::host_tail_probe::SplitPlan>,
+    #[cfg(all(feature = "compact-tail-test-probe", nxrt_resources))]
+    canonical_tail: Option<crate::host_tail_probe::CanonicalProof>,
     #[cfg(feature = "compact-tail-test-probe")]
-    bound_tail_extent: std::sync::OnceLock<crate::host_tail_probe::BoundExtent>,
+    bound_tail_extent: std::sync::OnceLock<(crate::host_tail_probe::BoundExtent, bool)>,
 }
 
 impl SubgraphComputeInfo {
@@ -121,6 +123,11 @@ impl SubgraphComputeInfo {
         host: crate::resources::HostApis,
         plan: Plan,
     ) -> *mut SubgraphComputeInfo {
+        #[cfg(all(feature = "compact-tail-test-probe", nxrt_resources))]
+        let (canonical_tail, plan) = {
+            let mut plan = plan;
+            (plan.canonical_tail.take(), plan)
+        };
         let mut base: ort::OrtNodeComputeInfo = unsafe { std::mem::zeroed() };
         base.ort_version_supported = ORT_API_VERSION;
         base.CreateState = Some(create_state);
@@ -145,6 +152,8 @@ impl SubgraphComputeInfo {
             split_attention: (!plan.requires_cpu_stream)
                 .then(|| crate::host_tail_probe::SplitPlan::recognize(&plan.nodes))
                 .flatten(),
+            #[cfg(all(feature = "compact-tail-test-probe", nxrt_resources))]
+            canonical_tail,
             #[cfg(feature = "compact-tail-test-probe")]
             bound_tail_extent: Default::default(),
             plan: Mutex::new(plan),
@@ -164,7 +173,7 @@ pub(crate) unsafe fn run_tail_test_fixture(
     // SAFETY: this fixture owns the live Compile callback object and presents a live test context.
     unsafe {
         let mut owner = Box::from_raw(owner);
-        owner.bound_tail_extent.set(extent).unwrap();
+        owner.bound_tail_extent.set((extent, false)).unwrap();
         let ptr = &mut *owner as *mut SubgraphComputeInfo;
         let base = ptr.cast::<ort::OrtNodeComputeInfo>();
         let mut state = std::ptr::null_mut();
@@ -188,6 +197,30 @@ unsafe extern "C" fn nxrt_test_query_staged_kv_tail_v1(
     output: *const std::ffi::c_char,
     positions: *const std::ffi::c_char,
     extent: Option<crate::host_tail_probe::BoundExtent>,
+) -> u32 {
+    query_tail(info, input, output, positions, extent, false)
+}
+
+#[cfg(all(feature = "compact-tail-test-probe", nxrt_resources))]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn nxrt_query_host_retained_kv_tail_v1(
+    info: *const ort::OrtNodeComputeInfo,
+    input: *const std::ffi::c_char,
+    output: *const std::ffi::c_char,
+    positions: *const std::ffi::c_char,
+    extent: Option<crate::host_tail_probe::BoundExtent>,
+) -> u32 {
+    query_tail(info, input, output, positions, extent, true)
+}
+
+#[cfg(feature = "compact-tail-test-probe")]
+fn query_tail(
+    info: *const ort::OrtNodeComputeInfo,
+    input: *const std::ffi::c_char,
+    output: *const std::ffi::c_char,
+    positions: *const std::ffi::c_char,
+    extent: Option<crate::host_tail_probe::BoundExtent>,
+    canonical: bool,
 ) -> u32 {
     std::panic::catch_unwind(|| {
         let Some(extent) = extent else { return 0 };
@@ -215,8 +248,12 @@ unsafe extern "C" fn nxrt_test_query_staged_kv_tail_v1(
         {
             return 0;
         }
-        let installed = owner.bound_tail_extent.get_or_init(|| extent);
-        if std::ptr::fn_addr_eq(*installed, extent) {
+        #[cfg(nxrt_resources)]
+        if canonical && owner.canonical_tail.is_none() {
+            return 0;
+        }
+        let installed = owner.bound_tail_extent.get_or_init(|| (extent, canonical));
+        if std::ptr::fn_addr_eq(installed.0, extent) && installed.1 == canonical {
             crate::host_tail_probe::MAX_DRAFT_ROWS as u32
         } else {
             0
@@ -487,7 +524,8 @@ unsafe fn compute_body(
         let api = &*info.ort_api;
         let mut plan = info.plan.lock().unwrap_or_else(|error| error.into_inner());
         #[cfg(feature = "compact-tail-test-probe")]
-        if let (Some(split), Some(&extent)) = (&info.split_attention, info.bound_tail_extent.get())
+        if let (Some(split), Some(&(extent, retained))) =
+            (&info.split_attention, info.bound_tail_extent.get())
         {
             let stream = info
                 .run_stream
@@ -502,9 +540,17 @@ unsafe fn compute_body(
                 resources,
                 extent,
                 #[cfg(nxrt_resources)]
+                canonical: if retained {
+                    info.canonical_tail.as_ref()
+                } else {
+                    None
+                },
+                #[cfg(nxrt_resources)]
                 exact_completion_unproven: std::cell::Cell::new(false),
             };
             let result = split.try_run(&mut plan, &call);
+            #[cfg(not(nxrt_resources))]
+            let _ = retained;
             #[cfg(nxrt_resources)]
             if call.exact_completion_unproven.get() {
                 info.run_gate.invalidate_completion();

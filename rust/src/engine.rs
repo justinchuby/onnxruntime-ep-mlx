@@ -621,6 +621,8 @@ impl CompiledSubgraph {
 /// Persistent per-subgraph MLX state: the topo-ordered nodes plus the persistent cache of
 /// wrapped/repacked constant arrays (keyed by name, reused across runs — freed with the plan).
 pub struct Plan {
+    #[cfg(all(feature = "compact-tail-test-probe", nxrt_resources))]
+    pub(crate) canonical_tail: Option<crate::host_tail_probe::CanonicalProof>,
     pub(crate) immutable_inputs: crate::resources::ImmutableInputCache,
     /// One immutable mathematical fact per binding. Declared before `nodes`
     /// so keys are dropped before the nodes' retained owned payloads.
@@ -932,6 +934,8 @@ impl Plan {
         });
         let widened_gemm_weights = widened_gemm_weights(&nodes);
         Plan {
+            #[cfg(all(feature = "compact-tail-test-probe", nxrt_resources))]
+            canonical_tail: None,
             nodes,
             cache: HashMap::new(),
             binary_scale_facts: HashMap::new(),

@@ -65,6 +65,18 @@ pub(crate) unsafe fn build_plan(
     let has_control_flow = any_control_flow(&nodes);
     let has_compile_barrier = has_compile_barrier(&nodes);
     let mut plan = Plan::new(nodes);
+    #[cfg(all(feature = "compact-tail-test-probe", nxrt_resources))]
+    if immutable_sources
+        && std::env::var("NXRT_MLX_CANONICAL_RETAINED_TAIL").as_deref() == Ok("1")
+        && let Some(split) = crate::host_tail_probe::SplitPlan::recognize(&plan.nodes)
+    {
+        plan.canonical_tail = crate::host_tail_probe::CanonicalProof::compile(
+            &split,
+            &plan.nodes,
+            &snapshot.ir,
+            &snapshot.value_by_name,
+        );
+    }
     fence_live_shape_values(&mut plan);
     if snapshot
         .ir

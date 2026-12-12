@@ -106,10 +106,16 @@ exercises a private Compute fixture on Metal. It admits only a whole kernel
 partition with two exclusive FP32 casts feeding a single masked Attention.
 The fixture provides bound-output extents, checks the exact requested output
 shapes, and compares compact execution with the normal full-output path.
-The prototype copies the retained prefix into provider-owned staging and
-never exposes caller-owned buffers to asynchronous GPU accesses. It is not
-built into the library and does not qualify the Native bridge or production
-resource scopes.
+The private prototype copies the retained prefix into provider-owned staging.
+With that same nondefault feature, `NXRT_MLX_CANONICAL_RETAINED_TAIL=1`
+allows negotiation of `nxrt_query_host_retained_kv_tail_v1` on a narrower
+compiled Host partition. The Q/K/V and ordinary result row extents must follow
+the same draft symbol as positions. The boolean mask must compare a compile-owned
+enumeration of key slots with those positions, not consume caller mask values.
+Compute checks the exact geometry and contiguous positions before evaluation,
+retains the original registered K/V without copying, and stages results before
+publication. This does not advertise batch prefix equivalence, change the
+legacy Host tail query, or enable the route in the default build.
 
 ## Compilation and precision
 

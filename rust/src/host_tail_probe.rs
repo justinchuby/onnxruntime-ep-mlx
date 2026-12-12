@@ -1,4 +1,4 @@
-//! Feature-gated compiled Compute prototype. Never a production capability declaration.
+//! Feature-gated compact Compute and the narrower retained-tail admission proof.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -22,6 +22,295 @@ pub(crate) type BoundExtent =
     unsafe extern "C" fn(*const ort::OrtKernelContext, usize, usize) -> i64;
 
 pub(crate) const MAX_DRAFT_ROWS: i32 = 2;
+
+#[cfg(nxrt_resources)]
+mod canonical {
+    use super::*;
+    use onnx_runtime_ir::{Dim, Graph, ValueId};
+
+    pub(crate) struct Proof {
+        inputs: Vec<(usize, String, u32, Vec<Dim>)>,
+        outputs: Vec<(OutRef, Vec<Dim>)>,
+        row: Dim,
+    }
+
+    fn extent(shape: &[Dim], row: Dim, rows: i32) -> Option<Vec<i32>> {
+        shape
+            .iter()
+            .map(|&d| {
+                if d == row {
+                    Some(rows)
+                } else {
+                    i32::try_from(d.as_static()?).ok()
+                }
+            })
+            .collect()
+    }
+
+    impl Proof {
+        pub(crate) fn compile(
+            split: &SplitPlan,
+            nodes: &[NodeDesc],
+            graph: &Graph,
+            ids: &HashMap<String, ValueId>,
+        ) -> Option<Self> {
+            let [attention] = split.attention.as_slice() else {
+                return None;
+            };
+            let fact = |name: &str| graph.try_value(*ids.get(name)?);
+            let shape = |name: &str| fact(name)?.tensor_shape();
+            let dtype = |name: &str| Some(fact(name)?.tensor_dtype()?.to_onnx() as u32);
+            let positions = &attention.writers[0].position_name;
+            let [Dim::Static(1), row @ Dim::Symbolic(_)] = shape(positions)?.as_slice() else {
+                return None;
+            };
+            let row = *row;
+            let pos_dtype = dtype(positions)?;
+            let boolean = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL;
+            let history = shape(&attention.writers[0].history_name)?;
+            let [
+                Dim::Static(1),
+                Dim::Static(heads),
+                Dim::Static(capacity),
+                Dim::Static(width),
+            ] = history.as_slice()
+            else {
+                return None;
+            };
+            if *capacity <= MAX_DRAFT_ROWS as usize
+                || *heads == 0
+                || !(32..=256).contains(width)
+                || width % 32 != 0
+                || !matches!(pos_dtype, I32 | I64)
+            {
+                return None;
+            }
+            let tail = [1.into(), (*heads).into(), row, (*width).into()];
+            let q_shape = shape(&attention.query.name)?;
+            let [
+                Dim::Static(1),
+                Dim::Static(q_heads),
+                q_rows,
+                Dim::Static(q_width),
+            ] = q_shape.as_slice()
+            else {
+                return None;
+            };
+            if *q_heads == 0
+                || q_heads % heads != 0
+                || *q_rows != row
+                || q_width != width
+                || dtype(&attention.query.name)? != FLOAT
+                || shape(&attention.output.name)? != q_shape
+            {
+                return None;
+            }
+            let producers: HashMap<_, _> = nodes
+                .iter()
+                .enumerate()
+                .flat_map(|(i, n)| n.outputs.iter().map(move |o| (o.name.as_str(), i)))
+                .collect();
+            let mut covered = split.skipped.clone();
+            covered.insert(attention.attention);
+            let mut inputs = vec![(
+                attention.writers[0].position,
+                positions.clone(),
+                pos_dtype,
+                vec![1.into(), row],
+            )];
+            let mut outputs = Vec::new();
+            // Only admit ordinary data dependencies whose lowering preserves
+            // every extent and the dtype, without inspecting live values.
+            let mut source = |port: &TensorRef, expected: &[Dim], ty| {
+                let mut port = port;
+                loop {
+                    if shape(&port.name)?.as_slice() != expected || dtype(&port.name)? != ty {
+                        return None;
+                    }
+                    if port.source == Src::CtxInput && !port.constant {
+                        inputs.push((port.ctx_index, port.name.clone(), ty, expected.to_vec()));
+                        return Some(());
+                    }
+                    let index = *producers.get(port.name.as_str())?;
+                    let node = &nodes[index];
+                    let [input] = node.inputs.as_slice() else {
+                        return None;
+                    };
+                    if !node.domain.is_empty()
+                        || node.op_type != "Neg"
+                        || !node.ints.is_empty()
+                        || !node.floats.is_empty()
+                    {
+                        return None;
+                    }
+                    covered.insert(index);
+                    port = input;
+                }
+            };
+            source(&attention.query, q_shape, FLOAT)?;
+            for writer in &attention.writers {
+                source(&writer.update, &tail, HALF)?;
+            }
+            for writer in &attention.writers {
+                if shape(&writer.history_name)? != history
+                    || shape(&writer.present.name)? != history
+                    || dtype(&writer.history_name)? != HALF
+                    || dtype(&writer.present.name)? != HALF
+                {
+                    return None;
+                }
+                inputs.push((
+                    writer.history,
+                    writer.history_name.clone(),
+                    HALF,
+                    history.clone(),
+                ));
+                outputs.push((writer.present.clone(), tail.to_vec()));
+            }
+            let mask = *producers.get(attention.mask.name.as_str())?;
+            let predicate = &nodes[mask];
+            let [keys, pos_view] = predicate.inputs.as_slice() else {
+                return None;
+            };
+            let positions_shape = [1.into(), 1.into(), row, 1.into()];
+            let key_shape = [1.into(), 1.into(), 1.into(), (*capacity).into()];
+            if !predicate.domain.is_empty()
+                || predicate.op_type != "LessOrEqual"
+                || !predicate.ints.is_empty()
+                || !predicate.floats.is_empty()
+                || shape(&attention.mask.name)?.as_slice()
+                    != [1.into(), 1.into(), row, (*capacity).into()]
+                || dtype(&attention.mask.name)? != boolean
+                || shape(&keys.name)?.as_slice() != key_shape
+                || dtype(&keys.name)? != pos_dtype
+                || !keys.is_constant_initializer()
+                || shape(&pos_view.name)?.as_slice() != positions_shape
+                || dtype(&pos_view.name)? != pos_dtype
+            {
+                return None;
+            }
+            // Small immutable literals are copied by Compile; a live-only
+            // initializer is never treated as proof of the enumeration.
+            let bytes = keys.init.as_ref()?.owned.as_ref()?;
+            let width = if pos_dtype == I64 { 8 } else { 4 };
+            if bytes.len() != capacity.checked_mul(width)?
+                || !bytes.chunks_exact(width).enumerate().all(|(i, b)| {
+                    let key = if width == 8 {
+                        i64::from_ne_bytes(b.try_into().unwrap())
+                    } else {
+                        i64::from(i32::from_ne_bytes(b.try_into().unwrap()))
+                    };
+                    usize::try_from(key) == Ok(i)
+                })
+            {
+                return None;
+            }
+            covered.insert(mask);
+            let pos_view_index = *producers.get(pos_view.name.as_str())?;
+            for writer in &attention.writers {
+                // FullBnsh already proved Expand(Unsqueeze(positions), Shape(update))
+                // including immutable axes and complete position coverage.
+                let expand = *producers.get(writer.indices.name.as_str())?;
+                let [view, target] = nodes[expand].inputs.as_slice() else {
+                    return None;
+                };
+                if producers.get(view.name.as_str()) != Some(&pos_view_index) {
+                    return None;
+                }
+                covered.extend([
+                    expand,
+                    pos_view_index,
+                    *producers.get(target.name.as_str())?,
+                ]);
+            }
+            let mut published = attention.output.name.as_str();
+            for (i, node) in nodes.iter().enumerate().skip(attention.attention + 1) {
+                if covered.contains(&i) {
+                    continue;
+                }
+                let ([port], [output]) = (node.inputs.as_slice(), node.outputs.as_slice()) else {
+                    return None;
+                };
+                if port.name != published
+                    || !node.domain.is_empty()
+                    || node.op_type != "Neg"
+                    || !node.ints.is_empty()
+                    || !node.floats.is_empty()
+                    || shape(&output.name)? != q_shape
+                    || dtype(&output.name)? != FLOAT
+                {
+                    return None;
+                }
+                covered.insert(i);
+                published = output.name.as_str();
+            }
+            for node in nodes {
+                for output in node.outputs.iter().filter(|o| o.external) {
+                    if outputs.iter().any(|(out, _)| out.name == output.name) {
+                        continue;
+                    }
+                    if output.name != published {
+                        return None;
+                    }
+                    outputs.push((output.clone(), q_shape.clone()));
+                }
+            }
+            if covered.len() != nodes.len()
+                || !outputs.iter().any(|(o, _)| o.name == published)
+                || inputs
+                    .iter()
+                    .any(|(_, _, _, s)| extent(s, row, MAX_DRAFT_ROWS).is_none())
+                || outputs
+                    .iter()
+                    .any(|(_, s)| extent(s, row, MAX_DRAFT_ROWS).is_none())
+            {
+                return None;
+            }
+            Some(Self {
+                inputs,
+                outputs,
+                row,
+            })
+        }
+
+        pub(super) fn check_inputs(
+            &self,
+            call: &Invocation<'_>,
+            rows: i32,
+        ) -> Result<(), MlxError> {
+            for (index, name, dtype, shape) in &self.inputs {
+                let host = call.input(*index)?;
+                if host.dtype != *dtype || Some(host.shape) != extent(shape, self.row, rows) {
+                    return Err(format!(
+                        "MLX retained tail: input '{name}' does not match the compiled draft geometry"
+                    ));
+                }
+            }
+            Ok(())
+        }
+
+        pub(super) fn bind_outputs(
+            &self,
+            call: &Invocation<'_>,
+            rows: i32,
+            mut occupied: Vec<Range<usize>>,
+        ) -> Result<HashMap<String, Host>, MlxError> {
+            self.outputs
+                .iter()
+                .map(|(out, shape)| {
+                    let shape = extent(shape, self.row, rows)
+                        .ok_or("MLX retained tail: invalid compiled output shape")?;
+                    let host = call.output(out, &shape)?;
+                    reserve_disjoint(&mut occupied, &host)?;
+                    Ok((out.name.clone(), host))
+                })
+                .collect()
+        }
+    }
+}
+
+#[cfg(nxrt_resources)]
+pub(crate) use canonical::Proof as CanonicalProof;
 
 const HALF: u32 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
 const FLOAT: u32 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
@@ -232,7 +521,7 @@ impl SplitAttention {
         {
             return Err("MLX compact tail: request exact draft-sized bindings for both FP16 K/V outputs with matching BNSH geometry".into());
         }
-        let (base, positions) = checked_append(&pos, *rows, *capacity)?;
+        let (base, positions) = checked_append(&pos, *rows, *capacity, call.has_canonical_proof())?;
         if ctx.dtype_of(mask) != mlx::mlx_dtype__MLX_BOOL
             || !matches!(ctx.shape_of(mask).as_slice(),
             [1, mh, mr, mk] if (*mh == 1 || mh == query_heads) && mr == rows && mk == capacity)
@@ -333,6 +622,7 @@ impl SplitAttention {
                 &call.input(self.writers[i].position)?,
                 extents[i] as i32,
                 *capacity,
+                call.has_canonical_proof(),
             )?;
             let owner = call.resources.retain_input_backing(slot)?
                 .ok_or_else(|| format!("MLX exact tail requires original retained input '{0}'; bind registered Host storage", self.writers[i].history_name))?;
@@ -428,7 +718,12 @@ impl SplitAttention {
     }
 }
 
-fn checked_append(pos: &Host, rows: i32, capacity: i32) -> Result<(i32, Vec<i64>), MlxError> {
+fn checked_append(
+    pos: &Host,
+    rows: i32,
+    capacity: i32,
+    allow_empty_prefix: bool,
+) -> Result<(i32, Vec<i64>), MlxError> {
     if rows <= 0 || pos.shape != [1, rows] || !matches!(pos.dtype, I32 | I64) {
         return Err(
             "MLX compact tail: supply integer positions with the exact draft extent".into(),
@@ -447,9 +742,13 @@ fn checked_append(pos: &Host, rows: i32, capacity: i32) -> Result<(i32, Vec<i64>
         .collect();
     let base = i32::try_from(positions[0])
         .ok()
-        .filter(|&b| b > 0 && b <= capacity - rows)
+        .filter(|&b| b >= i32::from(!allow_empty_prefix) && b <= capacity - rows)
         .filter(|&b| positions.iter().copied().eq(i64::from(b)..i64::from(b) + i64::from(rows)))
-        .ok_or("MLX compact tail: positions must give a nonempty retained prefix and a contiguous draft within capacity")?;
+        .ok_or(if allow_empty_prefix {
+            "MLX retained tail: positions must describe a nonnegative contiguous draft within capacity"
+        } else {
+            "MLX compact tail: positions must give a nonempty retained prefix and a contiguous draft within capacity"
+        })?;
     Ok((base, positions))
 }
 
@@ -599,7 +898,23 @@ impl SplitPlan {
             .map(|&slot| call.input(slot).map(|input| input.range()))
             .collect::<Result<Vec<_>, _>>()?;
         #[cfg(nxrt_resources)]
+        let checked_outputs = call
+            .canonical
+            .map(|proof| {
+                let rows = i32::try_from(compact[0].unwrap()[0])
+                    .map_err(|_| "MLX retained tail: invalid requested draft width")?;
+                if !(1..=MAX_DRAFT_ROWS).contains(&rows) {
+                    return Err("MLX retained tail: request a negotiated draft width".into());
+                }
+                proof.check_inputs(call, rows)?;
+                proof.bind_outputs(call, rows, occupied.clone())
+            })
+            .transpose()?;
+        #[cfg(not(nxrt_resources))]
+        let checked_outputs = None;
+        #[cfg(nxrt_resources)]
         let exact = ExactFault::requested()
+            .or_else(|| call.canonical.map(|_| ExactFault::None))
             .map(|fault| {
                 let histories = self
                     .attention
@@ -653,7 +968,7 @@ impl SplitPlan {
                 }
             }
             ctx.require_functional_compact_outputs()?;
-            prepare_outputs(&mut ctx, &nodes, call, occupied)
+            prepare_outputs(&mut ctx, &nodes, call, occupied, checked_outputs)
         })();
         let result = if unsafe { mlx::mlx_synchronize(call.stream) } != 0 {
             ctx.quarantine_staged_arrays();
@@ -703,6 +1018,7 @@ fn prepare_outputs(
     nodes: &[NodeDesc],
     call: &Invocation<'_>,
     mut occupied: Vec<Range<usize>>,
+    mut checked: Option<HashMap<String, Host>>,
 ) -> Result<Publication, MlxError> {
     let mut arrays = VectorArray::new();
     let external: Vec<_> = nodes
@@ -721,7 +1037,23 @@ fn prepare_outputs(
     let mut copies = Vec::with_capacity(external.len());
     for (index, output) in external.into_iter().enumerate() {
         let array = arrays.get(index);
-        let out = call.output(output, &ctx.shape_of(array.as_raw()))?;
+        let shape = ctx.shape_of(array.as_raw());
+        let out = if let Some(checked) = &mut checked {
+            let out = checked
+                .remove(&output.name)
+                .ok_or("MLX retained tail: output missing from compiled geometry")?;
+            if out.shape != shape {
+                return Err(format!(
+                    "MLX retained tail: evaluator violated compiled geometry for '{}'",
+                    output.name
+                ));
+            }
+            out
+        } else {
+            let out = call.output(output, &shape)?;
+            reserve_disjoint(&mut occupied, &out)?;
+            out
+        };
         let source = array.data_bytes();
         if array.size().checked_mul(array.itemsize()) != Some(out.bytes)
             || (out.bytes != 0 && source.is_null())
@@ -731,20 +1063,24 @@ fn prepare_outputs(
                 output.name
             ));
         }
-        let dst = out.range();
-        if out.bytes != 0
-            && occupied
-                .iter()
-                .any(|r| !r.is_empty() && r.start < dst.end && dst.start < r.end)
-        {
-            return Err(
-                "MLX compact tail: bind disjoint Host outputs that do not alias any input".into(),
-            );
-        }
-        occupied.push(dst);
         copies.push((output.name.clone(), out, source));
     }
     Ok(Publication { arrays, copies })
+}
+
+fn reserve_disjoint(occupied: &mut Vec<Range<usize>>, out: &Host) -> Result<(), MlxError> {
+    let dst = out.range();
+    if out.bytes != 0
+        && occupied
+            .iter()
+            .any(|r| !r.is_empty() && r.start < dst.end && dst.start < r.end)
+    {
+        return Err(
+            "MLX compact tail: bind disjoint Host outputs that do not alias any input".into(),
+        );
+    }
+    occupied.push(dst);
+    Ok(())
 }
 
 pub(crate) struct Invocation<'a> {
@@ -754,10 +1090,23 @@ pub(crate) struct Invocation<'a> {
     pub(crate) resources: &'a OperationResources,
     pub(crate) extent: BoundExtent,
     #[cfg(nxrt_resources)]
+    pub(crate) canonical: Option<&'a CanonicalProof>,
+    #[cfg(nxrt_resources)]
     pub(crate) exact_completion_unproven: std::cell::Cell<bool>,
 }
 
 impl Invocation<'_> {
+    fn has_canonical_proof(&self) -> bool {
+        #[cfg(nxrt_resources)]
+        {
+            self.canonical.is_some()
+        }
+        #[cfg(not(nxrt_resources))]
+        {
+            false
+        }
+    }
+
     fn input(&self, slot: usize) -> Result<Host, MlxError> {
         let value = read_ctx_input_value(self.api, self.context, slot)?;
         self.host(value, false)
