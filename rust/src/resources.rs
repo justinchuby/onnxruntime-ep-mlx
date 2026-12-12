@@ -316,12 +316,23 @@ impl OperationResources {
             )?;
             let mut failures = Vec::new();
             for index in 0..count {
-                if let Err(error) = check(
-                    input.ort,
-                    ((*input.api).invalidate_context_input.unwrap())(input.context, index),
-                    "quarantine original input after failed completion",
-                ) {
+                if let Err(error) = self.invalidate_input_at(index) {
                     failures.push(format!("input {index}: {error}"));
+                }
+
+                #[cfg(nxrt_resources)]
+                pub(crate) fn invalidate_input_at(&self, index: usize) -> Result<(), String> {
+                    let input = self
+                        .inputs
+                        .as_ref()
+                        .ok_or("MLX missing registered input API for quarantine")?;
+                    unsafe {
+                        check(
+                            input.ort,
+                            ((*input.api).invalidate_context_input.unwrap())(input.context, index),
+                            "quarantine original input after failed completion",
+                        )
+                    }
                 }
             }
             if failures.is_empty() {

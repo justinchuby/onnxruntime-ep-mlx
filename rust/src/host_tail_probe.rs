@@ -30,6 +30,26 @@ const BOOL: u32 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_B
 const I32: u32 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32;
 const I64: u32 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
 
+#[cfg(nxrt_resources)]
+#[derive(Clone, Copy)]
+enum ExactFault {
+    None = 0,
+    AfterCommit = 1,
+    LostReceipt = 2,
+}
+
+#[cfg(nxrt_resources)]
+impl ExactFault {
+    fn requested() -> Option<Self> {
+        match std::env::var("NXRT_STAGED_KV_TAIL_EXACT_METAL_PROBE").as_deref() {
+            Ok("1") => Some(Self::None),
+            Ok("fail") => Some(Self::AfterCommit),
+            Ok("lost") => Some(Self::LostReceipt),
+            _ => None,
+        }
+    }
+}
+
 struct Writer {
     history: usize,
     indices: TensorRef,
@@ -165,6 +185,7 @@ impl SplitAttention {
         ctx: &mut TranslationContext<'_>,
         call: &Invocation<'_>,
         extents: [i64; 2],
+        #[cfg(nxrt_resources)] exact: Option<(ExactFault, &[Array; 2])>,
     ) -> Result<(), MlxError> {
         let read = |slot| call.input(slot);
         let history = [
@@ -211,21 +232,7 @@ impl SplitAttention {
         {
             return Err("MLX compact tail: request exact draft-sized bindings for both FP16 K/V outputs with matching BNSH geometry".into());
         }
-        let positions: Vec<_> = pos
-            .as_bytes()
-            .chunks_exact(if pos.dtype == I32 { 4 } else { 8 })
-            .map(|b| {
-                if pos.dtype == I32 {
-                    i64::from(i32::from_ne_bytes(b.try_into().unwrap()))
-                } else {
-                    i64::from_ne_bytes(b.try_into().unwrap())
-                }
-            })
-            .collect();
-        let base = i32::try_from(positions[0]).ok()
-            .filter(|&b| b > 0 && b <= capacity - rows)
-            .filter(|&b| positions.iter().copied().eq(i64::from(b)..i64::from(b) + i64::from(*rows)))
-            .ok_or("MLX compact tail: positions must give a nonempty retained prefix and a contiguous draft within capacity")?;
+        let (base, positions) = checked_append(&pos, *rows, *capacity)?;
         if ctx.dtype_of(mask) != mlx::mlx_dtype__MLX_BOOL
             || !matches!(ctx.shape_of(mask).as_slice(),
             [1, mh, mr, mk] if (*mh == 1 || mh == query_heads) && mr == rows && mk == capacity)
@@ -256,7 +263,11 @@ impl SplitAttention {
         }
         let scale = attr_scale(node, *width);
         #[cfg(nxrt_resources)]
-        let exact = self.try_exact_metal(ctx, call, &history, q, tail, mask, base, scale)?;
+        let exact = exact
+            .map(|(fault, arrays)| {
+                self.run_exact_metal(ctx, call, arrays, q, tail, mask, base, scale, fault)
+            })
+            .transpose()?;
         #[cfg(not(nxrt_resources))]
         let exact = None;
         let y = if let Some(y) = exact {
@@ -295,43 +306,63 @@ impl SplitAttention {
     }
 
     #[cfg(nxrt_resources)]
-    #[allow(clippy::too_many_arguments)]
-    fn try_exact_metal(
+    fn preflight_exact(
         &self,
-        ctx: &mut TranslationContext<'_>,
         call: &Invocation<'_>,
-        history: &[Host; 2],
-        q: mlx::mlx_array,
-        tail: [mlx::mlx_array; 2],
-        mask: mlx::mlx_array,
-        base: i32,
-        scale: f32,
-    ) -> Result<Option<mlx::mlx_array>, MlxError> {
-        let mode = std::env::var("NXRT_STAGED_KV_TAIL_EXACT_METAL_PROBE").ok();
-        if !matches!(mode.as_deref(), Some("1" | "fail")) {
-            return Ok(None);
-        }
-        let import = |i: usize| -> Result<_, MlxError> {
-            let Some(owner) = call
-                .resources
-                .retain_input_backing(self.writers[i].history)?
-            else {
-                return Ok(None);
+        extents: [i64; 2],
+    ) -> Result<[Array; 2], MlxError> {
+        let import = |i: usize| -> Result<Array, MlxError> {
+            let slot = self.writers[i].history;
+            let history = call.input(slot)?;
+            let [1, heads, capacity, width] = history.shape.as_slice() else {
+                return Err("MLX exact tail requires batch-one BNSH history".into());
             };
-            let Some(array) = owner.import(&history[i].shape, mlx::mlx_dtype__MLX_FLOAT16)? else {
-                return Ok(None);
-            };
-            if array.data_bytes().cast() != history[i].data.cast_const() {
+            if history.dtype != HALF
+                || *heads <= 0
+                || !(32..=256).contains(width)
+                || width % 32 != 0
+                || !(1..=i64::from(MAX_DRAFT_ROWS)).contains(&extents[i])
+                || extents[i] >= i64::from(*capacity)
+                || extents[0] != extents[1]
+            {
+                return Err(
+                    "MLX exact tail needs FP16 history and exact compact K/V dimensions".into(),
+                );
+            }
+            checked_append(
+                &call.input(self.writers[i].position)?,
+                extents[i] as i32,
+                *capacity,
+            )?;
+            let owner = call.resources.retain_input_backing(slot)?
+                .ok_or_else(|| format!("MLX exact tail requires original retained input '{0}'; bind registered Host storage", self.writers[i].history_name))?;
+            let array = owner.import(&history.shape, mlx::mlx_dtype__MLX_FLOAT16)?
+                .ok_or_else(|| format!("MLX exact tail cannot import original input '{0}'; bind aligned unified-memory Host storage", self.writers[i].history_name))?;
+            if array.data_bytes().cast() != history.data.cast_const() {
                 return Err(
                     "MLX exact tail: imported data does not match the retained history address"
                         .into(),
                 );
             }
-            Ok(Some(array))
+            Ok(array)
         };
-        let (Some(key), Some(value)) = (import(0)?, import(1)?) else {
-            return Ok(None);
-        };
+        Ok([import(0)?, import(1)?])
+    }
+
+    #[cfg(nxrt_resources)]
+    #[allow(clippy::too_many_arguments)]
+    fn run_exact_metal(
+        &self,
+        ctx: &mut TranslationContext<'_>,
+        call: &Invocation<'_>,
+        history: &[Array; 2],
+        q: mlx::mlx_array,
+        tail: [mlx::mlx_array; 2],
+        mask: mlx::mlx_array,
+        base: i32,
+        scale: f32,
+        fault: ExactFault,
+    ) -> Result<mlx::mlx_array, MlxError> {
         let _exact = crate::trace::tracer().phase("test_staged_kv_tail_exact_metal");
         let shape = ctx.shape_of(q);
         if !(32..=256).contains(&shape[3]) || shape[3] % 32 != 0 || !scale.is_finite() {
@@ -342,7 +373,7 @@ impl SplitAttention {
         let q = ctx.contiguous_eval(q)?;
         let [k, v] = tail;
         let [k, v] = [ctx.contiguous_eval(k)?, ctx.contiguous_eval(v)?];
-        let inputs = [q, key.as_raw(), value.as_raw(), k, v, mask];
+        let inputs = [q, history[0].as_raw(), history[1].as_raw(), k, v, mask];
         let mut output = vec![0.0_f32; ctx.size_of(q)];
         let mut error = [0; 1024];
         unsafe extern "C" {
@@ -351,7 +382,7 @@ impl SplitAttention {
                 body: *const std::ffi::c_char,
                 base: i32,
                 scale: f32,
-                fail_after_commit: bool,
+                fault: i32,
                 output: *mut f32,
                 output_count: usize,
                 error: *mut std::ffi::c_char,
@@ -359,31 +390,67 @@ impl SplitAttention {
             ) -> i32;
         }
         let body = concat!(include_str!("ops/attention/retained_tail.metal"), "\0");
-        // The two imported arrays stay local; no lazy MLX node can access them.
-        // The direct Metal call joins its exact command on every post-commit exit.
-        if unsafe {
-            nxrt_mlx_exact_tail_probe(
-                inputs.as_ptr(),
-                body.as_ptr().cast(),
-                base,
-                scale,
-                mode.as_deref() == Some("fail"),
-                output.as_mut_ptr(),
-                output.len(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
-        } != 0
-        {
+        // The retained histories are never wired into the lazy MLX evaluator.
+        let status = {
+            let _submit = crate::trace::tracer().phase("test_staged_kv_tail_exact_submit");
+            unsafe {
+                nxrt_mlx_exact_tail_probe(
+                    inputs.as_ptr(),
+                    body.as_ptr().cast(),
+                    base,
+                    scale,
+                    fault as i32,
+                    output.as_mut_ptr(),
+                    output.len(),
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            }
+        };
+        if status != 0 {
             let error = unsafe { std::ffi::CStr::from_ptr(error.as_ptr()) };
-            return Err(format!("MLX exact tail: {}", error.to_string_lossy()));
+            let mut reason = format!("MLX exact tail: {}", error.to_string_lossy());
+            if status == 2 {
+                call.exact_completion_unproven.set(true);
+                for writer in &self.writers {
+                    if let Err(error) = call.resources.invalidate_input_at(writer.history) {
+                        reason.push_str(&format!(
+                            "; cannot revoke '{}': {error}",
+                            writer.history_name
+                        ));
+                    }
+                }
+                reason.push_str("; exact submission quarantined, recreate the provider");
+            }
+            return Err(reason);
         }
-        Ok(Some(ctx.from_host(
-            output.as_ptr().cast(),
-            &shape,
-            mlx::mlx_dtype__MLX_FLOAT32,
-        )))
+        Ok(ctx.from_host(output.as_ptr().cast(), &shape, mlx::mlx_dtype__MLX_FLOAT32))
     }
+}
+
+fn checked_append(pos: &Host, rows: i32, capacity: i32) -> Result<(i32, Vec<i64>), MlxError> {
+    if rows <= 0 || pos.shape != [1, rows] || !matches!(pos.dtype, I32 | I64) {
+        return Err(
+            "MLX compact tail: supply integer positions with the exact draft extent".into(),
+        );
+    }
+    let positions: Vec<_> = pos
+        .as_bytes()
+        .chunks_exact(if pos.dtype == I32 { 4 } else { 8 })
+        .map(|b| {
+            if pos.dtype == I32 {
+                i64::from(i32::from_ne_bytes(b.try_into().unwrap()))
+            } else {
+                i64::from_ne_bytes(b.try_into().unwrap())
+            }
+        })
+        .collect();
+    let base = i32::try_from(positions[0])
+        .ok()
+        .filter(|&b| b > 0 && b <= capacity - rows)
+        .filter(|&b| positions.iter().copied().eq(i64::from(b)..i64::from(b) + i64::from(rows)))
+        .ok_or("MLX compact tail: positions must give a nonempty retained prefix and a contiguous draft within capacity")?;
+    Ok((base, positions))
 }
 
 pub(crate) struct SplitPlan {
@@ -531,6 +598,18 @@ impl SplitPlan {
             .iter()
             .map(|&slot| call.input(slot).map(|input| input.range()))
             .collect::<Result<Vec<_>, _>>()?;
+        #[cfg(nxrt_resources)]
+        let exact = ExactFault::requested()
+            .map(|fault| {
+                let histories = self
+                    .attention
+                    .iter()
+                    .zip(compact.iter().flatten())
+                    .map(|(split, &extents)| split.preflight_exact(call, extents))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok::<_, MlxError>((fault, histories))
+            })
+            .transpose()?;
         let nodes = std::mem::take(&mut plan.nodes);
         let mut ctx =
             TranslationContext::new(plan, call.api, call.context, call.stream, call.resources);
@@ -540,12 +619,24 @@ impl SplitPlan {
                 .attention
                 .iter()
                 .zip(compact.into_iter().flatten())
+                .enumerate()
                 .peekable();
             for (index, node) in nodes.iter().enumerate() {
-                if let Some((split, extents)) = selected.next_if(|(s, _)| s.attention == index) {
+                if let Some((_ordinal, (split, extents))) =
+                    selected.next_if(|(_, (s, _))| s.attention == index)
+                {
                     let _split = crate::trace::tracer().phase("test_staged_kv_tail_attention");
                     split
-                        .encode(node, &mut ctx, call, extents)
+                        .encode(
+                            node,
+                            &mut ctx,
+                            call,
+                            extents,
+                            #[cfg(nxrt_resources)]
+                            exact
+                                .as_ref()
+                                .map(|(fault, histories)| (*fault, &histories[_ordinal])),
+                        )
                         .map_err(|error| {
                             format!("staged Attention output '{}': {error}", split.output.name)
                         })?;
@@ -566,8 +657,8 @@ impl SplitPlan {
         })();
         let result = if unsafe { mlx::mlx_synchronize(call.stream) } != 0 {
             ctx.quarantine_staged_arrays();
-            if let Ok(publication) = result {
-                std::mem::forget(publication);
+            if let Ok(Publication { arrays, copies: _ }) = result {
+                std::mem::forget(arrays);
             }
             Err("MLX compact tail: could not prove device completion; staging quarantined, recreate the provider".into())
         } else {
@@ -580,7 +671,7 @@ impl SplitPlan {
 }
 
 struct Publication {
-    _arrays: VectorArray,
+    arrays: VectorArray,
     copies: Vec<(String, Host, *const u8)>,
 }
 
@@ -653,10 +744,7 @@ fn prepare_outputs(
         occupied.push(dst);
         copies.push((output.name.clone(), out, source));
     }
-    Ok(Publication {
-        _arrays: arrays,
-        copies,
-    })
+    Ok(Publication { arrays, copies })
 }
 
 pub(crate) struct Invocation<'a> {
@@ -665,6 +753,8 @@ pub(crate) struct Invocation<'a> {
     pub(crate) stream: mlx::mlx_stream,
     pub(crate) resources: &'a OperationResources,
     pub(crate) extent: BoundExtent,
+    #[cfg(nxrt_resources)]
+    pub(crate) exact_completion_unproven: std::cell::Cell<bool>,
 }
 
 impl Invocation<'_> {

@@ -5,14 +5,19 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace mx = mlx::core;
 namespace {
-struct Join {
+struct Submission {
   id<MTLCommandBuffer> command;
-  ~Join() { [command waitUntilCompleted]; }
+  id<MTLBuffer> result;
+  // Retain MLX Data, not just the Metal buffers: an allocator may recycle
+  // still-live MTLBuffer objects after its last array drops.
+  std::vector<mx::array> inputs;
 };
 
 struct Arguments {
@@ -56,10 +61,35 @@ kernel void exact_tail(device const float* q [[buffer(0)]],
 
 extern "C" int nxrt_mlx_exact_tail_probe(
     const mlx_array* handles, const char* body, int base, float scale,
-    bool fail_after_commit, float* output, size_t output_count,
+    int fault, float* output, size_t output_count,
     char* error, size_t error_capacity) noexcept {
   @autoreleasepool {
-    try {
+    std::unique_ptr<Submission> submission;
+    bool may_have_submitted = false;
+    auto failure = [&](const char* reason) {
+      if (error_capacity) std::snprintf(error, error_capacity, "%s", reason);
+      if (!may_have_submitted) return 1;
+      @try {
+        auto status = submission->command.status;
+        if (status == MTLCommandBufferStatusCommitted ||
+            status == MTLCommandBufferStatusScheduled) {
+          [submission->command waitUntilCompleted];
+          status = submission->command.status;
+        }
+        if (status == MTLCommandBufferStatusCompleted ||
+            status == MTLCommandBufferStatusError) return 1;
+      } @catch (NSException* exception) {
+        if (error_capacity) std::snprintf(error, error_capacity,
+            "%s; cannot join private Metal command: %s", reason,
+            exception.reason.UTF8String ?: "unknown Metal exception");
+      }
+      // No callback, status or exception gives us a terminal receipt. Never
+      // give the allocator back storage that the command might still access.
+      (void)submission.release();
+      return 2;
+    };
+    @try {
+     try {
       std::array<id<MTLBuffer>, 6> buffers;
       std::array<NSUInteger, 6> offsets;
       for (size_t i = 0; i < buffers.size(); ++i) {
@@ -104,6 +134,12 @@ extern "C" int nxrt_mlx_exact_tail_probe(
         throw std::runtime_error(failure ? failure.localizedDescription.UTF8String
                                           : "exact tail could not create pipeline, output or command");
       }
+      submission = std::make_unique<Submission>();
+      submission->command = command;
+      submission->result = result;
+      submission->inputs.reserve(buffers.size());
+      for (size_t i = 0; i < buffers.size(); ++i)
+        submission->inputs.push_back(*static_cast<const mx::array*>(handles[i].ctx));
       auto encoder = [command computeCommandEncoder];
       if (!encoder) throw std::runtime_error("exact tail could not create a compute encoder");
       [encoder setComputePipelineState:pipeline];
@@ -117,9 +153,16 @@ extern "C" int nxrt_mlx_exact_tail_probe(
       [encoder dispatchThreadgroups:MTLSizeMake(args.query_heads, args.rows, 1)
               threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
       [encoder endEncoding];
+      may_have_submitted = true;
       [command commit];
-      Join join{command};
-      if (fail_after_commit) throw std::runtime_error("injected exact retained-tail failure after Metal commit");
+      if (fault == 2) {
+        // A genuine submit, then lose the receipt: do not wait or read status.
+        if (error_capacity) std::snprintf(error, error_capacity,
+            "injected lost exact retained-tail receipt after Metal commit");
+        (void)submission.release();
+        return 2;
+      }
+      if (fault == 1) throw std::runtime_error("injected exact retained-tail failure after Metal commit");
       [command waitUntilCompleted];
       if (command.status != MTLCommandBufferStatusCompleted) {
         throw std::runtime_error(command.error ? command.error.localizedDescription.UTF8String
@@ -127,12 +170,13 @@ extern "C" int nxrt_mlx_exact_tail_probe(
       }
       std::memcpy(output, result.contents, output_count * sizeof(float));
       return 0;
-    } catch (const std::exception& cause) {
-      if (error_capacity) std::snprintf(error, error_capacity, "%s", cause.what());
-      return 1;
-    } catch (...) {
-      if (error_capacity) std::snprintf(error, error_capacity, "unknown exact tail Metal error");
-      return 1;
+     } catch (const std::exception& cause) {
+       return failure(cause.what());
+     } catch (...) {
+       return failure("unknown exact tail Metal error");
+     }
+    } @catch (NSException* exception) {
+      return failure(exception.reason.UTF8String ?: "unknown Metal exception");
     }
   }
 }

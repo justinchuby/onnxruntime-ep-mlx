@@ -501,8 +501,15 @@ unsafe fn compute_body(
                 stream,
                 resources,
                 extent,
+                #[cfg(nxrt_resources)]
+                exact_completion_unproven: std::cell::Cell::new(false),
             };
-            match split.try_run(&mut plan, &call) {
+            let result = split.try_run(&mut plan, &call);
+            #[cfg(nxrt_resources)]
+            if call.exact_completion_unproven.get() {
+                info.run_gate.invalidate_completion();
+            }
+            match result {
                 Ok(true) => return ptr::null_mut(),
                 Ok(false) => {}
                 Err(error) => return ep_fail_status(api, error),
