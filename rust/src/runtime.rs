@@ -109,6 +109,10 @@ struct SubgraphComputeInfo {
     // boundary explicit at the Plan owner and protects teardown assumptions.
     plan: Mutex<Plan>,
     host_aliases: Vec<crate::host_alias::Binding>,
+    #[cfg(all(test, feature = "compact-tail-test-probe"))]
+    split_attention: Option<crate::host_tail_probe::SplitAttention>,
+    #[cfg(all(test, feature = "compact-tail-test-probe"))]
+    bound_tail_extent: Option<crate::host_tail_probe::BoundExtent>,
 }
 
 impl SubgraphComputeInfo {
@@ -137,8 +141,38 @@ impl SubgraphComputeInfo {
             } else {
                 Vec::new()
             },
+            #[cfg(all(test, feature = "compact-tail-test-probe"))]
+            split_attention: crate::host_tail_probe::SplitAttention::recognize(&plan.nodes),
+            #[cfg(all(test, feature = "compact-tail-test-probe"))]
+            bound_tail_extent: None,
             plan: Mutex::new(plan),
         }))
+    }
+}
+
+#[cfg(all(test, feature = "compact-tail-test-probe"))]
+pub(crate) unsafe fn run_tail_test_fixture(
+    api: &ort::OrtApi,
+    context: *mut ort::OrtKernelContext,
+    plan: Plan,
+    extent: crate::host_tail_probe::BoundExtent,
+) -> *mut ort::OrtStatus {
+    let owner =
+        SubgraphComputeInfo::new(api, crate::resources::HostApis::unscoped_for_test(), plan);
+    // SAFETY: this fixture owns the live Compile callback object and presents a live test context.
+    unsafe {
+        let mut owner = Box::from_raw(owner);
+        owner.bound_tail_extent = Some(extent);
+        let ptr = &mut *owner as *mut SubgraphComputeInfo;
+        let base = ptr.cast::<ort::OrtNodeComputeInfo>();
+        let mut state = std::ptr::null_mut();
+        let result = ((*base).CreateState.unwrap())(base, std::ptr::null_mut(), &mut state);
+        if !result.is_null() {
+            return result;
+        }
+        let result = ((*base).Compute.unwrap())(base, state, context);
+        ((*base).ReleaseState.unwrap())(base, state);
+        result
     }
 }
 
@@ -403,6 +437,27 @@ unsafe fn compute_body(
         let info = &*(state as *const SubgraphComputeInfo);
         let api = &*info.ort_api;
         let mut plan = info.plan.lock().unwrap_or_else(|error| error.into_inner());
+        #[cfg(all(test, feature = "compact-tail-test-probe"))]
+        if let (Some(split), Some(extent)) = (&info.split_attention, info.bound_tail_extent) {
+            let stream = info
+                .run_stream
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get_or_insert_with(Stream::new_default_gpu)
+                .as_raw();
+            let call = crate::host_tail_probe::Invocation {
+                api,
+                context: kctx,
+                stream,
+                resources,
+                extent,
+            };
+            match split.try_run(&mut plan, &call) {
+                Ok(true) => return ptr::null_mut(),
+                Ok(false) => {}
+                Err(error) => return ep_fail_status(api, error),
+            }
+        }
         plan.input_wraps.prune();
         let seq_len = crate::compiled::detect_seq_len(info.ort_api, kctx, &plan);
         let generation_key =

@@ -366,18 +366,18 @@ fn decode_attention(
 /// Shape-keyed Metal primitive only; the compiled partition must prove the
 /// split topology and own or synchronize borrowed storage before returning.
 #[allow(dead_code, reason = "Host-tail partition admission is not wired yet")]
-fn retained_tail_attention(
+pub(crate) fn retained_tail_attention(
     ctx: &mut TranslationContext,
     q: mlx::mlx_array,
     history: [mlx::mlx_array; 2],
     tail: [mlx::mlx_array; 2],
     mask: mlx::mlx_array,
-    positions: &[i64],
+    window: (&[i64], i32),
     scale: f32,
 ) -> Result<mlx::mlx_array, MlxError> {
     let qs = ctx.shape_of(q);
     let hs = ctx.shape_of(history[0]);
-    let ([1, heads, rows, width], [1, kv_heads, capacity, kv_width]) =
+    let ([1, heads, rows, width], [1, kv_heads, history_rows, kv_width]) =
         (qs.as_slice(), hs.as_slice())
     else {
         return Err("retained-tail attention: expected rank-4 batch-one BNSH Q and history".into());
@@ -407,11 +407,12 @@ fn retained_tail_attention(
     {
         return Err("retained-tail attention: use FP32 Q, finite scale, matching FP16 K/V, grouped heads, and a head width divisible by 32 up to 256".into());
     }
+    let (positions, capacity) = window;
     let base = positions
         .first()
         .and_then(|&position| i32::try_from(position).ok())
-        .filter(|&base| base >= 0)
-        .filter(|&base| base.checked_add(*rows).is_some_and(|end| end <= *capacity))
+        .filter(|&base| base >= 0 && base <= *history_rows && *history_rows <= capacity)
+        .filter(|&base| base.checked_add(*rows).is_some_and(|end| end <= capacity))
         .filter(|&base| {
             positions.len() == *rows as usize
                 && positions
@@ -633,7 +634,7 @@ fn attr_int(n: &NodeDesc, name: &str, default: i64) -> i64 {
     n.ints.get(name).copied().unwrap_or(default)
 }
 
-fn attr_scale(n: &NodeDesc, hd: i32) -> f32 {
+pub(crate) fn attr_scale(n: &NodeDesc, hd: i32) -> f32 {
     match n.floats.get("scale") {
         Some(&s) if s != 0.0 => s,
         _ => 1.0 / (hd as f32).sqrt(),
@@ -5446,8 +5447,16 @@ mod tests {
         ));
         let scale = 0.25;
         let positions = [P as i64, P as i64 + 1, P as i64 + 2];
-        let y =
-            retained_tail_attention(&mut ctx, q, history, tail, mask, &positions, scale).unwrap();
+        let y = retained_tail_attention(
+            &mut ctx,
+            q,
+            history,
+            tail,
+            mask,
+            (&positions, C as i32),
+            scale,
+        )
+        .unwrap();
         ctx.bind(&output("y"), y);
 
         let mut expected = Vec::new();
@@ -5500,8 +5509,16 @@ mod tests {
             &[1, 1, R as i32, R as i32],
             mlx::mlx_dtype__MLX_BOOL,
         ));
-        let y = retained_tail_attention(&mut ctx, q, history, tail, first_only, &[0, 1, 2], scale)
-            .unwrap();
+        let y = retained_tail_attention(
+            &mut ctx,
+            q,
+            history,
+            tail,
+            first_only,
+            (&[0, 1, 2], C as i32),
+            scale,
+        )
+        .unwrap();
         ctx.bind(&output("y"), y);
         let first_values: Vec<_> = (0..H * R)
             .flat_map(|i| (0..D).map(move |d| v(i / R / (H / KV), P, d)))
@@ -5509,15 +5526,30 @@ mod tests {
         assert_output(&mut ctx, "y", &shape, &first_values);
 
         for invalid in [&[][..], &[-1, 0, 1], &[2, 4, 5], &[6, 7, 8], &[i64::MAX; 3]] {
-            let err = retained_tail_attention(&mut ctx, q, history, tail, mask, invalid, scale)
-                .unwrap_err();
+            let err = retained_tail_attention(
+                &mut ctx,
+                q,
+                history,
+                tail,
+                mask,
+                (invalid, C as i32),
+                scale,
+            )
+            .unwrap_err();
             assert!(err.contains("contiguous draft append"), "{err}");
         }
         let short_mask =
             slice(&mut ctx, mask, &[0; 4], &[1, H as i32, R as i32, P as i32]).unwrap();
-        let err =
-            retained_tail_attention(&mut ctx, q, history, tail, short_mask, &positions, scale)
-                .unwrap_err();
+        let err = retained_tail_attention(
+            &mut ctx,
+            q,
+            history,
+            tail,
+            short_mask,
+            (&positions, C as i32),
+            scale,
+        )
+        .unwrap_err();
         assert!(err.contains("mask covering all logical keys"), "{err}");
     }
 

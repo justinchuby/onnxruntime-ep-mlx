@@ -28,6 +28,8 @@ mod ep;
 mod factory;
 mod host_alias;
 mod host_bytes;
+#[cfg(all(test, feature = "compact-tail-test-probe"))]
+mod host_tail_probe;
 mod input_wrap;
 mod logging;
 mod memory;

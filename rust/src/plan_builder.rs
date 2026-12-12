@@ -1317,7 +1317,7 @@ unsafe fn release_status(api: &ort::OrtApi, status: *mut ort::OrtStatus) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use onnx_runtime_ir::{DataType, Graph, Node};
 
@@ -1359,113 +1359,115 @@ mod tests {
         assert!(!crate::compiled::general_enabled(false, nodes));
     }
 
+    pub(crate) fn paired_scatter_test_plan(
+        heads: usize,
+        axes: [i64; 2],
+        shape_source: &str,
+        extra_history_reader: bool,
+    ) -> Plan {
+        let mut graph = Graph::new();
+        let rows = Dim::Symbolic(graph.intern_symbol("draft"));
+        let fixed = |heads| vec![1.into(), Dim::Static(heads), 8.into(), 64.into()];
+        let draft = |heads| vec![1.into(), Dim::Static(heads), rows, 64.into()];
+        let specs = [
+            ("positions", DataType::Int64, vec![1.into(), rows]),
+            ("axes", DataType::Int64, vec![2.into()]),
+            (
+                "view",
+                DataType::Int64,
+                vec![1.into(), 1.into(), rows, 1.into()],
+            ),
+            ("past_k", DataType::Float16, fixed(2)),
+            ("past_v", DataType::Float16, fixed(2)),
+            ("update_k", DataType::Float16, draft(2)),
+            ("update_v", DataType::Float16, draft(heads)),
+            ("present_k", DataType::Float16, fixed(2)),
+            ("present_v", DataType::Float16, fixed(2)),
+            ("shape_k", DataType::Int64, vec![4.into()]),
+            ("shape_v", DataType::Int64, vec![4.into()]),
+            ("indices_k", DataType::Int64, draft(2)),
+            ("indices_v", DataType::Int64, draft(heads)),
+            ("other", DataType::Float16, fixed(2)),
+        ];
+        let ids: HashMap<_, _> = specs
+            .into_iter()
+            .map(|(name, dtype, shape)| {
+                (
+                    name.to_owned(),
+                    graph.create_named_value(name, dtype, shape),
+                )
+            })
+            .collect();
+        let inputs = ["positions", "past_k", "past_v", "update_k", "update_v"];
+        for name in inputs {
+            graph.add_input(ids[name]);
+        }
+        for name in ["present_k", "present_v"] {
+            graph.add_output(ids[name]);
+        }
+        let mut ops = vec![
+            ("Unsqueeze", vec!["positions", "axes"], "view"),
+            ("Shape", vec!["update_k"], "shape_k"),
+            ("Shape", vec![shape_source], "shape_v"),
+            ("Expand", vec!["view", "shape_k"], "indices_k"),
+            ("Expand", vec!["view", "shape_v"], "indices_v"),
+            (
+                "ScatterElements",
+                vec!["past_k", "indices_k", "update_k"],
+                "present_k",
+            ),
+            (
+                "ScatterElements",
+                vec!["past_v", "indices_v", "update_v"],
+                "present_v",
+            ),
+        ];
+        if extra_history_reader {
+            ops.push(("Identity", vec!["past_v"], "other"));
+        }
+        let mut axes = InitData {
+            shape: vec![2],
+            dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+            count: 2,
+            data: ptr::null(),
+            owned: Some(Arc::new(
+                axes.into_iter()
+                    .flat_map(i64::to_ne_bytes)
+                    .collect::<Vec<_>>()
+                    .into(),
+            )),
+        };
+        axes.data = axes.owned.as_ref().unwrap().as_ptr().cast();
+        let mut nodes = Vec::new();
+        for (op, names, out) in ops {
+            graph.insert_node(Node::new(
+                NodeId(0),
+                op,
+                names.iter().map(|name| Some(ids[*name])).collect(),
+                vec![ids[out]],
+            ));
+            let mut n = test_node(op, &names, out);
+            for input in &mut n.inputs {
+                if let Some(slot) = inputs.iter().position(|name| *name == input.name) {
+                    input.source = Src::CtxInput;
+                    input.ctx_index = slot;
+                } else if input.name == "axes" {
+                    input.source = Src::Initializer;
+                    input.init = Some(axes.clone());
+                }
+            }
+            if op == "ScatterElements" {
+                n.ints.insert("axis".into(), 2);
+                n.outputs[0].external = true;
+            }
+            nodes.push(n);
+        }
+        recognize_scatter_slots(&mut nodes, &graph, &ids);
+        Plan::new(nodes)
+    }
+
     #[test]
     fn compiled_scatter_plan_distinguishes_paired_full_writes_from_scalar_hints() {
-        fn lower(
-            heads: usize,
-            axes: [i64; 2],
-            shape_source: &str,
-            extra_history_reader: bool,
-        ) -> Plan {
-            let mut graph = Graph::new();
-            let rows = Dim::Symbolic(graph.intern_symbol("draft"));
-            let fixed = |heads| vec![1.into(), Dim::Static(heads), 8.into(), 64.into()];
-            let draft = |heads| vec![1.into(), Dim::Static(heads), rows, 64.into()];
-            let specs = [
-                ("positions", DataType::Int64, vec![1.into(), rows]),
-                ("axes", DataType::Int64, vec![2.into()]),
-                (
-                    "view",
-                    DataType::Int64,
-                    vec![1.into(), 1.into(), rows, 1.into()],
-                ),
-                ("past_k", DataType::Float16, fixed(2)),
-                ("past_v", DataType::Float16, fixed(2)),
-                ("update_k", DataType::Float16, draft(2)),
-                ("update_v", DataType::Float16, draft(heads)),
-                ("present_k", DataType::Float16, fixed(2)),
-                ("present_v", DataType::Float16, fixed(2)),
-                ("shape_k", DataType::Int64, vec![4.into()]),
-                ("shape_v", DataType::Int64, vec![4.into()]),
-                ("indices_k", DataType::Int64, draft(2)),
-                ("indices_v", DataType::Int64, draft(heads)),
-                ("other", DataType::Float16, fixed(2)),
-            ];
-            let ids: HashMap<_, _> = specs
-                .into_iter()
-                .map(|(name, dtype, shape)| {
-                    (
-                        name.to_owned(),
-                        graph.create_named_value(name, dtype, shape),
-                    )
-                })
-                .collect();
-            let inputs = ["positions", "past_k", "past_v", "update_k", "update_v"];
-            for name in inputs {
-                graph.add_input(ids[name]);
-            }
-            for name in ["present_k", "present_v"] {
-                graph.add_output(ids[name]);
-            }
-            let mut ops = vec![
-                ("Unsqueeze", vec!["positions", "axes"], "view"),
-                ("Shape", vec!["update_k"], "shape_k"),
-                ("Shape", vec![shape_source], "shape_v"),
-                ("Expand", vec!["view", "shape_k"], "indices_k"),
-                ("Expand", vec!["view", "shape_v"], "indices_v"),
-                (
-                    "ScatterElements",
-                    vec!["past_k", "indices_k", "update_k"],
-                    "present_k",
-                ),
-                (
-                    "ScatterElements",
-                    vec!["past_v", "indices_v", "update_v"],
-                    "present_v",
-                ),
-            ];
-            if extra_history_reader {
-                ops.push(("Identity", vec!["past_v"], "other"));
-            }
-            let axes = InitData {
-                shape: vec![2],
-                dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
-                count: 2,
-                data: ptr::null(),
-                owned: Some(Arc::new(
-                    axes.into_iter()
-                        .flat_map(i64::to_ne_bytes)
-                        .collect::<Vec<_>>()
-                        .into(),
-                )),
-            };
-            let mut nodes = Vec::new();
-            for (op, names, out) in ops {
-                graph.insert_node(Node::new(
-                    NodeId(0),
-                    op,
-                    names.iter().map(|name| Some(ids[*name])).collect(),
-                    vec![ids[out]],
-                ));
-                let mut n = test_node(op, &names, out);
-                for input in &mut n.inputs {
-                    if let Some(slot) = inputs.iter().position(|name| *name == input.name) {
-                        input.source = Src::CtxInput;
-                        input.ctx_index = slot;
-                    } else if input.name == "axes" {
-                        input.source = Src::Initializer;
-                        input.init = Some(axes.clone());
-                    }
-                }
-                if op == "ScatterElements" {
-                    n.ints.insert("axis".into(), 2);
-                    n.outputs[0].external = true;
-                }
-                nodes.push(n);
-            }
-            recognize_scatter_slots(&mut nodes, &graph, &ids);
-            Plan::new(nodes)
-        }
         for (heads, axes, shape, reader, paired) in [
             (2, [1, 3], "update_v", false, true),
             (2, [-1, -3], "update_v", false, true),
@@ -1474,7 +1476,7 @@ mod tests {
             (2, [1, 3], "update_k", false, false),
             (2, [1, 3], "update_v", true, false),
         ] {
-            let plan = lower(heads, axes, shape, reader);
+            let plan = paired_scatter_test_plan(heads, axes, shape, reader);
             for scatter in &plan.nodes[5..7] {
                 assert_eq!(
                     matches!(

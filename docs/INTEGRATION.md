@@ -98,9 +98,18 @@ broadcast the same draft position input across every BNSH head and channel
 from ordinary single-row hints. The proof does not identify their attention
 consumers or change execution: both variants retain the existing full-output
 and single-row alias paths. The EP does not advertise
-`nxrt_query_host_kv_tail_v1`. That still requires proving the attention
-consumer topology, binding compact K/V outputs, and ensuring completion or
-quarantine of provider-owned staging.
+`nxrt_query_host_kv_tail_v1`; the production path has not qualified the
+attention consumers, compact output bindings, or Host-access completion.
+
+`cargo test --locked --release --features compact-tail-test-probe --lib host_tail_probe`
+exercises a private Compute fixture on Metal. It admits only a whole kernel
+partition with two exclusive FP32 casts feeding a single masked Attention.
+The fixture provides bound-output extents, checks the exact requested output
+shapes, and compares compact execution with the normal full-output path.
+The prototype copies the retained prefix into provider-owned staging and
+never exposes caller-owned buffers to asynchronous GPU accesses. It is not
+built into the library and does not qualify the Native bridge or production
+resource scopes.
 
 ## Compilation and precision
 
