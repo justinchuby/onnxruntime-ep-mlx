@@ -10,6 +10,7 @@ use std::{
 };
 
 unsafe extern "C" {
+    fn nxrt_mlx_probe_interval_api() -> *const c_void;
     #[cfg(test)]
     fn nxrt_mlx_probe_interval_receipts(error: *mut c_char, capacity: usize) -> i32;
     fn nxrt_mlx_probe_storage_contract(error: *mut c_char, capacity: usize) -> i32;
@@ -27,6 +28,16 @@ unsafe extern "C" {
         error: *mut c_char,
         capacity: usize,
     ) -> i32;
+}
+
+/// Access the test-only table with the layout in `native/completion_probe.mm`.
+///
+/// # Safety
+/// Calls must use the real function signatures and live fixture handles
+/// on their creating thread. Release each handle once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_mlx_interval_probe_v1() -> *const c_void {
+    unsafe { nxrt_mlx_probe_interval_api() }
 }
 
 #[test]
