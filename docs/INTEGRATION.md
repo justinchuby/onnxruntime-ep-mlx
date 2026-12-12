@@ -50,6 +50,13 @@ compiled-partition admission. A future input binding must borrow the dedicated
 owner without exposing it through ordinary device array aliases or cached Host
 views, and a submission with unproven completion must keep the owner unavailable.
 
+With `completion-test-probe`, the optional `nxrt_mlx_onnx_write_fixture_v1`
+table lets a Native test pass a real compiled ONNX device output to the primitive
+without a Host copy. The table is absent in ordinary builds. The fixture covers
+one contiguous dense interval and does not admit a multi-head BNSH sequence
+slice, which needs an atomic set of disjoint intervals. It does not expose the
+written allocation as a graph input.
+
 ## Large-decoder partition metadata
 
 The EP infers residual layer boundaries from graph topology for decoders of

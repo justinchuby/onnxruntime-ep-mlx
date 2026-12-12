@@ -29,6 +29,92 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+#[repr(C)]
+struct WriteScope {
+    allocation: u64,
+    submission: u64,
+    start: usize,
+    end: usize,
+}
+
+unsafe extern "C" {
+    fn nxrt_mlx_onnx_write_create(bytes: usize, generation: *mut u64) -> *mut c_void;
+    fn nxrt_mlx_onnx_write_destroy(owner: *mut c_void);
+    fn nxrt_mlx_onnx_write_submit_array(
+        owner: *mut c_void,
+        source: mlx::mlx_array,
+        start: usize,
+        bytes: usize,
+        out: *mut *mut c_void,
+    ) -> i32;
+    fn nxrt_mlx_onnx_write_scope(receipt: *mut c_void, out: *mut WriteScope);
+    fn nxrt_mlx_onnx_write_wait(receipt: *mut c_void) -> i32;
+    fn nxrt_mlx_onnx_write_release(receipt: *mut c_void);
+    fn nxrt_mlx_onnx_write_snapshot(owner: *mut c_void, out: *mut c_void, bytes: usize) -> i32;
+}
+
+unsafe extern "C" fn submit_onnx_output(
+    owner: *mut c_void,
+    api: *const ort::OrtApi,
+    value: *const ort::OrtValue,
+    start: usize,
+    bytes: usize,
+    out: *mut *mut c_void,
+) -> i32 {
+    // Safety contract: the test host owns a live callback table, value, and
+    // writable receipt slot. A producer evaluation error is not a write.
+    unsafe { out.write(std::ptr::null_mut()) };
+    match std::panic::catch_unwind(|| unsafe {
+        let source = crate::device::completed_fixture_output(&*api, value)?;
+        Ok::<_, String>(nxrt_mlx_onnx_write_submit_array(
+            owner,
+            source.as_raw(),
+            start,
+            bytes,
+            out,
+        ))
+    }) {
+        Ok(Ok(status)) => status,
+        Ok(Err(error)) => {
+            log::error!("MLX ONNX resident fixture could not complete its source: {error}");
+            0
+        }
+        Err(_) => 2,
+    }
+}
+
+#[repr(C)]
+struct OnnxWriteApi {
+    create: unsafe extern "C" fn(usize, *mut u64) -> *mut c_void,
+    destroy: unsafe extern "C" fn(*mut c_void),
+    submit: unsafe extern "C" fn(
+        *mut c_void,
+        *const ort::OrtApi,
+        *const ort::OrtValue,
+        usize,
+        usize,
+        *mut *mut c_void,
+    ) -> i32,
+    scope: unsafe extern "C" fn(*mut c_void, *mut WriteScope),
+    wait: unsafe extern "C" fn(*mut c_void) -> i32,
+    release: unsafe extern "C" fn(*mut c_void),
+    snapshot: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> i32,
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn nxrt_mlx_onnx_write_fixture_v1() -> *const c_void {
+    static API: OnnxWriteApi = OnnxWriteApi {
+        create: nxrt_mlx_onnx_write_create,
+        destroy: nxrt_mlx_onnx_write_destroy,
+        submit: submit_onnx_output,
+        scope: nxrt_mlx_onnx_write_scope,
+        wait: nxrt_mlx_onnx_write_wait,
+        release: nxrt_mlx_onnx_write_release,
+        snapshot: nxrt_mlx_onnx_write_snapshot,
+    };
+    std::ptr::from_ref(&API).cast()
+}
+
 #[test]
 fn compiled_gpu_result_blits_to_a_dedicated_resident_owner() {
     let mut error = [0; 256];

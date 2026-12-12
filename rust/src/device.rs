@@ -327,6 +327,21 @@ pub(crate) fn array(
     Ok(loaded_array(api, value)?.map(|loaded| loaded.array))
 }
 
+#[cfg(all(feature = "completion-test-probe", nxrt_resources))]
+pub(crate) fn completed_fixture_output(
+    api: &ort::OrtApi,
+    value: *const ort::OrtValue,
+) -> Result<Array, MlxError> {
+    let loaded = loaded_array(api, value)?.ok_or("expected a bound MLX device output")?;
+    if loaded.stream_kind != DefaultStreamKind::Gpu {
+        return Err("the resident write fixture requires a GPU output".into());
+    }
+    let mut arrays = VectorArray::new();
+    arrays.append(loaded.array.as_raw());
+    crate::mlx::eval(&arrays)?;
+    Ok(loaded.array)
+}
+
 pub(crate) fn host_data(
     api: &ort::OrtApi,
     value: *const ort::OrtValue,

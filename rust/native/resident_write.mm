@@ -10,6 +10,7 @@
 
 #ifdef NXRT_MLX_RESIDENT_WRITE_TEST
 #include <mlx/mlx.h>
+#include <mlx/c/array.h>
 #include <array>
 #include <cstdio>
 #include <cstring>
@@ -178,6 +179,61 @@ WaitStatus wait_resident_write(WriteReceipt& receipt) noexcept {
 }
 
 #ifdef NXRT_MLX_RESIDENT_WRITE_TEST
+using OwnerHandle = std::shared_ptr<ResidentAllocation>;
+using ReceiptHandle = std::shared_ptr<WriteReceipt>;
+
+extern "C" void* nxrt_mlx_onnx_write_create(size_t bytes, uint64_t* generation_id) noexcept {
+  try {
+    auto owner = allocate_resident(bytes);
+    std::memset(owner->buffer.contents, 0, bytes);
+    *generation_id = owner->generation_id;
+    return new OwnerHandle(std::move(owner));
+  } catch (...) {
+    return nullptr;
+  }
+}
+
+extern "C" void nxrt_mlx_onnx_write_destroy(void* owner) noexcept {
+  delete static_cast<OwnerHandle*>(owner);
+}
+
+extern "C" int nxrt_mlx_onnx_write_submit_array(void* owner, mlx_array source, size_t start,
+                                                 size_t bytes, void** out) noexcept {
+  *out = nullptr;
+  try {
+    const auto& array = *static_cast<const mx::array*>(source.ctx);
+    if (array.nbytes() != bytes) return 0;
+    auto slot = std::make_unique<ReceiptHandle>();
+    auto submission = submit_resident_write(*static_cast<OwnerHandle*>(owner), array, start);
+    if (submission.status == SubmitStatus::not_submitted) return 0;
+    *slot = std::move(submission.receipt);
+    *out = slot.release();
+    return submission.status == SubmitStatus::submitted ? 1 : 2;
+  } catch (...) {
+    return 0;
+  }
+}
+
+extern "C" void nxrt_mlx_onnx_write_scope(void* raw, WriteScope* scope) noexcept {
+  *scope = resident_write_scope(**static_cast<ReceiptHandle*>(raw));
+}
+
+extern "C" int nxrt_mlx_onnx_write_wait(void* raw) noexcept {
+  return wait_resident_write(**static_cast<ReceiptHandle*>(raw)) == WaitStatus::completed ? 0 : 1;
+}
+
+extern "C" void nxrt_mlx_onnx_write_release(void* raw) noexcept {
+  delete static_cast<ReceiptHandle*>(raw);
+}
+
+extern "C" int nxrt_mlx_onnx_write_snapshot(void* raw, void* out, size_t bytes) noexcept {
+  const auto& owner = **static_cast<OwnerHandle*>(raw);
+  if (owner.thread != std::this_thread::get_id() || owner.unavailable ||
+      bytes != owner.buffer.length) return 1;
+  std::memcpy(out, owner.buffer.contents, bytes);
+  return 0;
+}
+
 extern "C" int nxrt_mlx_test_resident_write(char* error, size_t capacity) noexcept {
   try {
     const auto require = [](bool condition, const char* message) {
