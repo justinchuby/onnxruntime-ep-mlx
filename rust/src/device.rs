@@ -343,10 +343,25 @@ pub(crate) fn completed_fixture_output(
     if loaded.stream_kind != DefaultStreamKind::Gpu {
         return Err("the resident write fixture requires a GPU output".into());
     }
+    // Compiled Slice can return a strided view. Pack just that result on the
+    // GPU before handing its storage to the exact-range Metal blit.
+    let mut packed = Array::new();
+    let stream = default_stream(loaded.stream_kind);
+    if unsafe {
+        mlx::mlx_contiguous(
+            packed.as_mut_ptr(),
+            loaded.array.as_raw(),
+            false,
+            stream.as_raw(),
+        )
+    } != 0
+    {
+        return Err("the resident write fixture could not pack the compiled GPU output".into());
+    }
     let mut arrays = VectorArray::new();
-    arrays.append(loaded.array.as_raw());
+    arrays.append(packed.as_raw());
     crate::mlx::eval(&arrays)?;
-    Ok(loaded.array)
+    Ok(packed)
 }
 
 pub(crate) fn host_data(
