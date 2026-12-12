@@ -76,6 +76,14 @@ cursor and refuses any shape other than the full logical prefix. FP16 views
 retain the physical per-head stride and pin both backing lifetimes through
 their leases; ordinary device arrays are unchanged.
 
+The same test feature admits the exact four-node read-only ONNX Attention
+v25 fixture to Native's semantic inventory: out-of-place K, V, and visibility
+Casts feed a single Y output, with no past/present or diagnostics. The
+ordinary Attention registration and plan-level cross-run cache guards remain
+unchanged. The FP32 Casts read the strided FP16 leases without donating
+their backing; this fixture does not remove full-prefix Cast work or certify
+the broader Attention family.
+
 ## Large-decoder partition metadata
 
 The EP infers residual layer boundaries from graph topology for decoders of

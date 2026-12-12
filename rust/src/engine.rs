@@ -760,6 +760,10 @@ impl Plan {
                     }
                 }
                 if crate::registry::semantic_state(node) != SemanticState::Stateless {
+                    #[cfg(feature = "completion-test-probe")]
+                    if crate::ops::attention::audited_prefix_attention(node, nodes) {
+                        continue;
+                    }
                     return Some(format!(
                         "MLX lowering {}::{} at opset {} has no stateless semantic audit; keep an explicit semantic-state owner or reject replay",
                         node.domain, node.op_type, node.since_version

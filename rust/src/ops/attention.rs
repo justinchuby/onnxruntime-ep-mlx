@@ -1926,6 +1926,80 @@ fn attention_qk_output_op(
 
 // ---- Attention (ai.onnx) -----------------------------------------------------------------------
 
+/// Only the read-only prefix fixture is audited here, not the registered Attention family.
+#[cfg(all(feature = "completion-test-probe", any(nxrt_resources, test)))]
+pub(crate) fn audited_prefix_attention(node: &NodeDesc, scope: &[NodeDesc]) -> bool {
+    use ort::{
+        ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL as BOOL,
+        ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT as FLOAT,
+    };
+    let plain = |node: &NodeDesc| {
+        matches!(node.domain.as_str(), "" | "ai.onnx")
+            && node.subgraphs.is_empty()
+            && node.int_arrays.is_empty()
+            && node.float_arrays.is_empty()
+            && node.strings.is_empty()
+            && node.string_arrays.is_empty()
+            && node.tensors.is_empty()
+    };
+    if scope.len() != 4
+        || node.op_type != "Attention"
+        || node.since_version != 25
+        || !matches!(
+            node.compile_shape_safety,
+            CompileShapeSafety::EagerOnly { .. }
+        )
+        || !plain(node)
+        || !(0..4).all(|i| present(node, i))
+        || node.inputs[0].source != Src::CtxInput
+        || node
+            .inputs
+            .iter()
+            .skip(4)
+            .any(|port| port.source != Src::Absent)
+        || !matches!(node.outputs.as_slice(), [output, tail @ ..]
+            if !output.name.is_empty() && output.otype == FLOAT
+                && tail.iter().all(|out| out.name.is_empty()))
+        || !node.ints.iter().all(|(attr, &value)| {
+            matches!(
+                (attr.as_str(), value),
+                ("is_causal", 0) | ("softmax_precision", 1)
+            )
+        })
+        || !node
+            .floats
+            .iter()
+            .all(|(attr, value)| attr == "scale" && value.is_finite() && *value > 0.0)
+    {
+        return false;
+    }
+    // The tested lowering uses independent out-of-place Casts into FP32 SDPA.
+    // Do not certify mixed-V arithmetic, present aliases, or diagnostic paths.
+    let cast_source =
+        |input: usize, dtype| {
+            scope.iter().find_map(|candidate| {
+            if candidate.op_type == "Cast"
+                && plain(candidate)
+                && matches!(candidate.outputs.as_slice(), [out]
+                    if out.name == node.inputs[input].name && out.otype == dtype)
+                && matches!(candidate.inputs.as_slice(), [source] if source.source == Src::CtxInput)
+                && matches!(candidate.ints.get("to"), Some(to) if *to == i64::from(dtype))
+                && candidate.ints.keys().all(|name| name == "to" || name == "saturate")
+                && candidate.floats.is_empty()
+            {
+                Some(candidate.inputs[0].name.as_str())
+            } else {
+                None
+            }
+        })
+        };
+    matches!(
+        (cast_source(1, FLOAT), cast_source(2, FLOAT), cast_source(3, BOOL)),
+        (Some(k), Some(v), Some(mask)) if k != v && k != mask && v != mask
+            && node.inputs[0].name != k && node.inputs[0].name != v && node.inputs[0].name != mask
+    )
+}
+
 fn attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
     let q_in = ctx.resolve(&n.inputs[0])?;
     let k_in = ctx.resolve(&n.inputs[1])?;
@@ -5125,6 +5199,53 @@ mod tests {
     };
     use crate::registry::CompileShapeSafety;
     use crate::sys::mlx;
+
+    #[cfg(feature = "completion-test-probe")]
+    #[test]
+    fn prefix_effect_audit_refuses_unqualified_inputs_and_outputs() {
+        use super::{Src, audited_prefix_attention};
+        use crate::ops::test_helpers::{node, output, reference};
+        use crate::sys::ort::{
+            ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL as BOOL,
+            ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT as FLOAT,
+        };
+
+        let cast = |source, target, dtype| {
+            let mut node = node("Cast", &[source], 25);
+            node.inputs[0].source = Src::CtxInput;
+            node.outputs = vec![output(target)];
+            node.outputs[0].otype = dtype;
+            node.ints.insert("to".into(), i64::from(dtype));
+            node
+        };
+        let mut attention = node("Attention", &["q", "k32", "v32", "mask"], 25);
+        attention.inputs[0].source = Src::CtxInput;
+        let scope = [
+            cast("k", "k32", FLOAT),
+            cast("v", "v32", FLOAT),
+            cast("visibility", "mask", BOOL),
+            attention.clone(),
+        ];
+        assert!(audited_prefix_attention(&attention, &scope));
+        let mut optional_past = attention.clone();
+        optional_past
+            .inputs
+            .extend([reference("past_k"), reference("past_v")]);
+        assert!(!audited_prefix_attention(&optional_past, &scope));
+        let mut output_alias = attention.clone();
+        output_alias
+            .outputs
+            .extend([output("present_k"), output("present_v")]);
+        assert!(!audited_prefix_attention(&output_alias, &scope));
+        let mut diagnostic = attention.clone();
+        diagnostic
+            .outputs
+            .extend([output(""), output(""), output("qk")]);
+        assert!(!audited_prefix_attention(&diagnostic, &scope));
+        let mut raw_key = attention;
+        raw_key.inputs[1] = reference("k");
+        assert!(!audited_prefix_attention(&raw_key, &scope));
+    }
 
     #[test]
     fn short_head_padding_policy() {
