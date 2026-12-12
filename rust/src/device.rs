@@ -324,6 +324,13 @@ pub(crate) fn array(
     api: &ort::OrtApi,
     value: *const ort::OrtValue,
 ) -> Result<Option<Array>, MlxError> {
+    #[cfg(all(feature = "completion-test-probe", nxrt_resources))]
+    if crate::completion_probe::has_read_binding() && is_device_tensor(api, value)? {
+        let (token, shape, dtype, _) = metadata(api, value)?;
+        if let Some(array) = crate::completion_probe::import_read(token, &shape, dtype, false)? {
+            return Ok(Some(array));
+        }
+    }
     Ok(loaded_array(api, value)?.map(|loaded| loaded.array))
 }
 
@@ -346,6 +353,11 @@ pub(crate) fn host_data(
     api: &ort::OrtApi,
     value: *const ort::OrtValue,
 ) -> Result<Option<*const c_void>, MlxError> {
+    #[cfg(all(feature = "completion-test-probe", nxrt_resources))]
+    if crate::completion_probe::has_read_binding() && is_device_tensor(api, value)? {
+        let (token, shape, dtype, _) = metadata(api, value)?;
+        crate::completion_probe::import_read(token, &shape, dtype, true)?;
+    }
     let Some(loaded) = loaded_array(api, value)? else {
         return Ok(None);
     };

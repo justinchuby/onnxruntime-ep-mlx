@@ -5,6 +5,7 @@ use crate::{
     sys::{mlx, ort},
 };
 use std::{
+    cell::Cell,
     ffi::{c_char, c_void},
     sync::{Arc, Mutex},
 };
@@ -51,6 +52,58 @@ unsafe extern "C" {
     fn nxrt_mlx_onnx_write_wait(receipt: *mut c_void) -> i32;
     fn nxrt_mlx_onnx_write_release(receipt: *mut c_void);
     fn nxrt_mlx_onnx_write_snapshot(owner: *mut c_void, out: *mut c_void, bytes: usize) -> i32;
+    fn nxrt_mlx_onnx_write_gate(owner: *mut c_void, open: bool) -> i32;
+    fn nxrt_mlx_onnx_read_acquire(owner: *mut c_void, scope: *const WriteScope) -> *mut c_void;
+    fn nxrt_mlx_onnx_read_release(lease: *mut c_void);
+    fn nxrt_mlx_onnx_read_import(lease: *mut c_void, shape: *const i32, rank: usize)
+    -> *mut c_void;
+}
+
+thread_local! {
+    static READ_BINDING: Cell<Option<(*const c_void, *mut c_void)>> = const { Cell::new(None) };
+}
+
+unsafe extern "C" fn bind_read(token: *const c_void, lease: *mut c_void) -> i32 {
+    READ_BINDING.with(|binding| {
+        if token.is_null() || lease.is_null() || binding.get().is_some() {
+            return 1;
+        }
+        binding.set(Some((token, lease)));
+        0
+    })
+}
+
+extern "C" fn unbind_read() {
+    READ_BINDING.set(None);
+}
+
+pub(crate) fn has_read_binding() -> bool {
+    READ_BINDING.get().is_some()
+}
+
+pub(crate) fn import_read(
+    token: *const c_void,
+    shape: &[i64],
+    dtype: u32,
+    host_access: bool,
+) -> Result<Option<crate::mlx::Array>, String> {
+    let Some((_, lease)) = READ_BINDING.get().filter(|(bound, _)| *bound == token) else {
+        return Ok(None);
+    };
+    if host_access || dtype != ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT {
+        return Err(
+            "resident fixture input needs a GPU float32 view; Host access is not allowed".into(),
+        );
+    }
+    let shape = shape
+        .iter()
+        .map(|&dim| crate::engine::dim_i32(dim))
+        .collect::<Result<Vec<_>, _>>()?;
+    let ctx = unsafe { nxrt_mlx_onnx_read_import(lease, shape.as_ptr(), shape.len()) };
+    if ctx.is_null() {
+        return Err("resident read lease cannot import this shape or prove non-donation".into());
+    }
+    Ok(Some(crate::mlx::Array::from_raw(mlx::mlx_array { ctx })))
 }
 
 unsafe extern "C" fn submit_onnx_output(
@@ -99,10 +152,15 @@ struct OnnxWriteApi {
     wait: unsafe extern "C" fn(*mut c_void) -> i32,
     release: unsafe extern "C" fn(*mut c_void),
     snapshot: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> i32,
+    gate: unsafe extern "C" fn(*mut c_void, bool) -> i32,
+    acquire_read: unsafe extern "C" fn(*mut c_void, *const WriteScope) -> *mut c_void,
+    release_read: unsafe extern "C" fn(*mut c_void),
+    bind_read: unsafe extern "C" fn(*const c_void, *mut c_void) -> i32,
+    unbind_read: extern "C" fn(),
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn nxrt_mlx_onnx_write_fixture_v1() -> *const c_void {
+extern "C" fn nxrt_mlx_onnx_roundtrip_fixture_v1() -> *const c_void {
     static API: OnnxWriteApi = OnnxWriteApi {
         create: nxrt_mlx_onnx_write_create,
         destroy: nxrt_mlx_onnx_write_destroy,
@@ -111,6 +169,11 @@ extern "C" fn nxrt_mlx_onnx_write_fixture_v1() -> *const c_void {
         wait: nxrt_mlx_onnx_write_wait,
         release: nxrt_mlx_onnx_write_release,
         snapshot: nxrt_mlx_onnx_write_snapshot,
+        gate: nxrt_mlx_onnx_write_gate,
+        acquire_read: nxrt_mlx_onnx_read_acquire,
+        release_read: nxrt_mlx_onnx_read_release,
+        bind_read,
+        unbind_read,
     };
     std::ptr::from_ref(&API).cast()
 }

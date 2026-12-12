@@ -14,6 +14,7 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #endif
 
 namespace nxrt::mlx_native {
@@ -43,6 +44,11 @@ class ResidentAllocation {
   const uint64_t generation_id = generation();
   uint64_t next_submission = 1;
   bool unavailable = false;
+#ifdef NXRT_MLX_RESIDENT_WRITE_TEST
+  id<MTLSharedEvent> gate;
+  std::optional<WriteScope> committed;
+  std::atomic<size_t> readers{0};
+#endif
 };
 
 class WriteReceipt {
@@ -101,6 +107,11 @@ Submission submit_resident_write(const std::shared_ptr<ResidentAllocation>& targ
   if (target->unavailable || target->next_submission == max_id) {
     return reject("resident owner has an unproven write or exhausted submission IDs; use a fresh owner");
   }
+#ifdef NXRT_MLX_RESIDENT_WRITE_TEST
+  if (target->readers.load() != 0) {
+    return reject("resident owner has a live read lease; finish reading before writing");
+  }
+#endif
   @autoreleasepool {
     std::shared_ptr<WriteReceipt> receipt;
     @try {
@@ -125,6 +136,9 @@ Submission submit_resident_write(const std::shared_ptr<ResidentAllocation>& targ
           return reject("source must be independent Metal storage on the resident owner's device");
         }
         auto command = [target->queue commandBuffer];
+#ifdef NXRT_MLX_RESIDENT_WRITE_TEST
+        if (target->gate) [command encodeWaitForEvent:target->gate value:1];
+#endif
         auto blit = [command blitCommandEncoder];
         if (!blit) return reject("could not encode a resident Metal blit; recreate the device owner");
         [blit copyFromBuffer:input sourceOffset:source_start
@@ -170,6 +184,9 @@ WaitStatus wait_resident_write(WriteReceipt& receipt) noexcept {
       if (pins.command.status != MTLCommandBufferStatusCompleted) return WaitStatus::uncertain;
       receipt.completed_ = true;
       pins.target->unavailable = false;
+#ifdef NXRT_MLX_RESIDENT_WRITE_TEST
+      pins.target->committed = receipt.scope_;
+#endif
       return WaitStatus::completed;
     } @catch (NSException* exception) {
       (void)exception;
@@ -181,6 +198,83 @@ WaitStatus wait_resident_write(WriteReceipt& receipt) noexcept {
 #ifdef NXRT_MLX_RESIDENT_WRITE_TEST
 using OwnerHandle = std::shared_ptr<ResidentAllocation>;
 using ReceiptHandle = std::shared_ptr<WriteReceipt>;
+
+class ReadLease final : public mx::allocator::Allocator {
+ public:
+  ReadLease(OwnerHandle owner, WriteScope scope) : owner_(std::move(owner)), scope_(scope) {
+    owner_->readers.fetch_add(1);
+  }
+  ~ReadLease() override { owner_->readers.fetch_sub(1); }
+  mx::allocator::Buffer malloc(size_t) override {
+    throw std::runtime_error("resident read leases cannot allocate workspace");
+  }
+  void free(mx::allocator::Buffer) override { std::terminate(); }
+  size_t size(mx::allocator::Buffer buffer) const override {
+    if (buffer.ptr() != raw()) throw std::runtime_error("wrong resident buffer for read lease");
+    return owner_->buffer.length;
+  }
+  void* raw() const { return (__bridge void*)owner_->buffer; }
+  size_t start() const { return scope_.start; }
+  size_t bytes() const { return scope_.end - scope_.start; }
+ private:
+  OwnerHandle owner_;
+  WriteScope scope_;
+};
+
+using ReadHandle = std::shared_ptr<ReadLease>;
+
+extern "C" int nxrt_mlx_onnx_write_gate(void* raw, bool open) noexcept {
+  const auto& owner = **static_cast<OwnerHandle*>(raw);
+  if (owner.thread != std::this_thread::get_id()) return 1;
+  auto& gate = (*static_cast<OwnerHandle*>(raw))->gate;
+  if (open) {
+    if (gate) gate.signaledValue = 1;
+    gate = nil;
+  } else {
+    if (owner.unavailable || gate) return 1;
+    gate = [owner.queue.device newSharedEvent];
+    if (!gate) return 1;
+  }
+  return 0;
+}
+
+extern "C" void* nxrt_mlx_onnx_read_acquire(void* raw, const WriteScope* scope) noexcept {
+  const auto& owner = *static_cast<OwnerHandle*>(raw);
+  if (owner->thread != std::this_thread::get_id() || owner->unavailable ||
+      !owner->committed) return nullptr;
+  const auto& actual = *owner->committed;
+  if (actual.allocation != scope->allocation || actual.submission != scope->submission ||
+      actual.start != scope->start || actual.end != scope->end) return nullptr;
+  try { return new ReadHandle(std::make_shared<ReadLease>(owner, actual)); }
+  catch (...) { return nullptr; }
+}
+
+extern "C" void nxrt_mlx_onnx_read_release(void* raw) noexcept {
+  delete static_cast<ReadHandle*>(raw);
+}
+
+extern "C" void* nxrt_mlx_onnx_read_import(void* raw, const int32_t* shape,
+                                          size_t rank) noexcept {
+  try {
+    const auto& lease = *static_cast<ReadHandle*>(raw);
+    if (!rank) return nullptr;
+    size_t bytes = sizeof(float);
+    for (size_t i = 0; i < rank; ++i) {
+      if (shape[i] <= 0 || static_cast<size_t>(shape[i]) > lease->bytes() / bytes) return nullptr;
+      bytes *= static_cast<size_t>(shape[i]);
+    }
+    if (bytes != lease->bytes()) return nullptr;
+    // The custom-deleter Data is never donatable, and its allocator lease
+    // keeps the owner unavailable to writers through escaped GPU views.
+    auto imported = std::make_unique<mx::array>(
+        mx::allocator::Data(mx::allocator::Buffer(lease->raw()), [](auto) {}, lease),
+        mx::Shape(shape, shape + rank), mx::float32);
+    imported->copy_shared_buffer(*imported, imported->strides(), imported->flags(),
+                                 imported->size(), lease->start() / sizeof(float));
+    if (imported->is_donatable()) return nullptr;
+    return imported.release();
+  } catch (...) { return nullptr; }
+}
 
 extern "C" void* nxrt_mlx_onnx_write_create(size_t bytes, uint64_t* generation_id) noexcept {
   try {
@@ -266,6 +360,19 @@ extern "C" int nxrt_mlx_test_resident_write(char* error, size_t capacity) noexce
     require(foreign_wait == WaitStatus::uncertain && target->unavailable,
             "foreign-thread wait must not unlock a real submission");
     require(wait_resident_write(*first.receipt) == WaitStatus::completed, "wait for the real blit");
+    std::unique_ptr<ReadHandle> read(static_cast<ReadHandle*>(
+        nxrt_mlx_onnx_read_acquire(&target, &scope)));
+    require(read && submit_resident_write(target, source, 0).status == SubmitStatus::not_submitted,
+            "a live read lease must exclude another write");
+    constexpr int32_t read_shape[] = {2};
+    std::unique_ptr<mx::array> view(static_cast<mx::array*>(
+        nxrt_mlx_onnx_read_import(read.get(), read_shape, 1)));
+    require(view && !view->is_donatable() && view->buffer().ptr() == (__bridge void*)target->buffer,
+            "the reader must borrow the original Metal buffer without donation or copying");
+    read.reset();
+    require(submit_resident_write(target, source, 0).status == SubmitStatus::not_submitted,
+            "an imported view must keep the lease after the explicit handle is released");
+    view.reset();
     std::array<int, 6> actual;
     std::memcpy(actual.data(), target->buffer.contents, sizeof(actual));
     require(actual == std::array{91, 92, 17, 29, 95, 96}, "blit changed a guard or copied bad data");

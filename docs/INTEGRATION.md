@@ -50,12 +50,15 @@ compiled-partition admission. A future input binding must borrow the dedicated
 owner without exposing it through ordinary device array aliases or cached Host
 views, and a submission with unproven completion must keep the owner unavailable.
 
-With `completion-test-probe`, the optional `nxrt_mlx_onnx_write_fixture_v1`
-table lets a Native test pass a real compiled ONNX device output to the primitive
-without a Host copy. The table is absent in ordinary builds. The fixture covers
-one contiguous dense interval and does not admit a multi-head BNSH sequence
-slice, which needs an atomic set of disjoint intervals. It does not expose the
-written allocation as a graph input.
+With `completion-test-probe`, the optional `nxrt_mlx_onnx_roundtrip_fixture_v1`
+table lets a Native test pass a real compiled ONNX device output to the
+primitive without a Host copy. A subsequent invocation can borrow the exact
+committed interval as a non-donatable float32 Metal view. The lease pins the
+owner and excludes writers through the lifetime of the imported MLX storage.
+Pending or unproven receipts cannot mint leases. Only the final consumer
+output is read to Host as a test oracle. The table is absent from ordinary
+builds; it neither advertises graph admission nor accepts multi-head BNSH
+sequence slices, which need an atomic set of disjoint intervals.
 
 ## Large-decoder partition metadata
 
