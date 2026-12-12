@@ -47,6 +47,8 @@ mod resident_kv;
 mod resident_value;
 mod resources;
 mod runtime;
+#[cfg(all(feature = "completion-test-probe", nxrt_resources))]
+mod runtime_prefix_probe;
 #[cfg(any(nxrt_resources, test))]
 mod semantic_state;
 mod shared_initializers;

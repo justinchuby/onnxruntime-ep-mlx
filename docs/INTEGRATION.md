@@ -86,8 +86,12 @@ The registered reader proof accepts an exact four-node ONNX Attention v25
 graph: out-of-place K, V, and visibility Casts feed a single Y output with
 no past/present or diagnostics. Ordinary Attention registration and
 cross-run cache guards are unchanged. This profile still materializes
-the full-prefix FP32 Casts. `completion-test-probe` is independent;
-enable it alongside `resident-kv` only to exercise lost-receipt injection.
+the full-prefix FP32 Casts. `completion-test-probe` independently exposes
+test-only loss injection and a cold runtime-prefix reader diagnostic.
+The diagnostic recognizes three private zero-start Slices with a shared
+runtime end feeding the three Casts. It leaves ordinary semantic inventory
+and the resident lease ABI unchanged. It has been exercised with one
+Host-bound Metal kernel, not with full-capacity resident leases.
 
 ## Large-decoder partition metadata
 

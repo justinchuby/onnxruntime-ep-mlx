@@ -96,6 +96,10 @@ pub(crate) unsafe fn build_plan(
     {
         plan.regional = crate::regional::Schedule::build(&plan.nodes);
     }
+    #[cfg(all(feature = "completion-test-probe", nxrt_resources))]
+    {
+        plan.runtime_prefix_probe = crate::runtime_prefix_probe::prove(&plan, &snapshot);
+    }
     Ok(plan)
 }
 

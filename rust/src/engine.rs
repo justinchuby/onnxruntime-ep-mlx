@@ -599,6 +599,8 @@ impl CompiledSubgraph {
 /// Persistent per-subgraph MLX state: the topo-ordered nodes plus the persistent cache of
 /// wrapped/repacked constant arrays (keyed by name, reused across runs — freed with the plan).
 pub struct Plan {
+    #[cfg(all(feature = "completion-test-probe", nxrt_resources))]
+    pub(crate) runtime_prefix_probe: bool,
     pub(crate) immutable_inputs: crate::resources::ImmutableInputCache,
     /// One immutable mathematical fact per binding. Declared before `nodes`
     /// so keys are dropped before the nodes' retained owned payloads.
@@ -736,7 +738,7 @@ impl Plan {
     }
 
     #[cfg(any(nxrt_resources, test))]
-    fn has_cross_run_attention_state(&self) -> bool {
+    pub(crate) fn has_cross_run_attention_state(&self) -> bool {
         self.native_attention_decode
             || self.narrow_shared_kv
             || !self.narrow_kv_inputs.is_empty()
@@ -928,6 +930,8 @@ impl Plan {
         });
         let widened_gemm_weights = widened_gemm_weights(&nodes);
         Plan {
+            #[cfg(all(feature = "completion-test-probe", nxrt_resources))]
+            runtime_prefix_probe: false,
             nodes,
             cache: HashMap::new(),
             binary_scale_facts: HashMap::new(),

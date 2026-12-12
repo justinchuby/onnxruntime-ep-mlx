@@ -1,0 +1,168 @@
+//! Compile-time evidence for a test-only runtime-bounded reader. This does not
+//! alter semantic-state inventory or authorize any resident lease.
+use crate::engine::{NodeDesc, Plan, Src, TensorRef};
+use crate::ops::attention::{prefix_attention_header, prefix_plain_node};
+use crate::ort_graph::{DimensionMetadata as Dim, OrtGraphSnapshot};
+use crate::sys::ort::{self, ONNXTensorElementDataType as DType};
+use onnx_runtime_ir::DataType;
+use std::collections::HashSet;
+
+fn literal(input: &TensorRef, expected: i64) -> bool {
+    input.is_constant_initializer()
+        && input.init.as_ref().is_some_and(|init| {
+            init.dtype == DataType::Int64.to_onnx() as DType
+                && init.shape == [1]
+                && init.count == 1
+                && init
+                    .owned
+                    .as_deref()
+                    .is_some_and(|bytes| &**bytes == expected.to_le_bytes())
+        })
+}
+
+fn static_shape(snapshot: &OrtGraphSnapshot, name: &str, dtype: DataType) -> Option<Vec<usize>> {
+    let fact = snapshot
+        .values
+        .get(snapshot.value_by_name.get(name)?)?
+        .tensor
+        .as_ref()?;
+    if fact.dtype != Some(dtype) {
+        return None;
+    }
+    fact.shape
+        .as_ref()?
+        .iter()
+        .map(|dim| match dim {
+            Dim::Static(n) => Some(*n),
+            Dim::Symbolic(_) => None,
+        })
+        .collect()
+}
+
+pub(crate) fn prove(plan: &Plan, snapshot: &OrtGraphSnapshot) -> bool {
+    prove_profile(plan, snapshot).is_some()
+}
+
+fn prove_profile(plan: &Plan, snapshot: &OrtGraphSnapshot) -> Option<()> {
+    let scope = &plan.nodes;
+    if scope.len() != 7
+        || plan.has_cross_run_attention_state()
+        || plan.compiled.enabled
+        || plan.prefill.enabled
+        || plan.general.enabled
+        || plan.regional.is_some()
+    {
+        return None;
+    }
+    let node = scope.iter().find(|node| prefix_attention_header(node))?;
+    let [query, key, value, mask] = node.inputs.as_slice() else {
+        return None;
+    };
+    let [output] = node.outputs.as_slice() else {
+        return None;
+    };
+    if !output.external || output.ctx_index != 0 || node.ints.get("softmax_precision") != Some(&1) {
+        return None;
+    }
+    let runtime = |input: &TensorRef| {
+        input.source == Src::CtxInput && !input.constant && !input.name.is_empty()
+    };
+    if !runtime(query) {
+        return None;
+    }
+    let query_shape = static_shape(snapshot, &query.name, DataType::Float32)?;
+    let [1, query_heads, 1, width] = query_shape.as_slice() else {
+        return None;
+    };
+    if *query_heads == 0
+        || *width == 0
+        || static_shape(snapshot, &output.name, DataType::Float32)? != query_shape
+    {
+        return None;
+    }
+    let private = |input: &TensorRef, op, dtype: DataType| -> Option<&NodeDesc> {
+        if input.source != Src::Intermediate
+            || scope
+                .iter()
+                .flat_map(|n| &n.inputs)
+                .filter(|i| i.name == input.name)
+                .count()
+                != 1
+        {
+            return None;
+        }
+        let candidate = scope.iter().find(|n| {
+            matches!(n.outputs.as_slice(), [out]
+            if out.name == input.name && !out.external && out.otype == dtype.to_onnx() as DType)
+        })?;
+        (candidate.op_type == op && prefix_plain_node(candidate) && candidate.floats.is_empty())
+            .then_some(candidate)
+    };
+    let mut selected = HashSet::new();
+    let mut data_slots = HashSet::from([query.ctx_index]);
+    let mut end_port = None;
+    let mut geometry = None;
+    for (operand, src_dtype, dst_dtype, axis) in [
+        (key, DataType::Float16, DataType::Float32, 2),
+        (value, DataType::Float16, DataType::Float32, 2),
+        (mask, DataType::Bool, DataType::Bool, 3),
+    ] {
+        let cast = private(operand, "Cast", dst_dtype)?;
+        let [cast_input] = cast.inputs.as_slice() else {
+            return None;
+        };
+        if cast.ints.len() != 1
+            || cast.ints.get("to").copied() != Some(i64::from(dst_dtype.to_onnx()))
+        {
+            return None;
+        }
+        let slice = private(cast_input, "Slice", src_dtype)?;
+        let [data, start, end, axes] = slice.inputs.as_slice() else {
+            return None;
+        };
+        if slice.since_version < 10
+            || !slice.ints.is_empty()
+            || !selected.insert(&cast.outputs[0].name)
+            || !selected.insert(&slice.outputs[0].name)
+            || !runtime(data)
+            || !runtime(end)
+            || !data_slots.insert(data.ctx_index)
+            || !literal(start, 0)
+            || !literal(axes, axis)
+            || end_port
+                .replace((end.name.as_str(), end.ctx_index))
+                .is_some_and(|old| old != (end.name.as_str(), end.ctx_index))
+            || static_shape(snapshot, &end.name, DataType::Int64)? != [1]
+        {
+            return None;
+        }
+        let shape = static_shape(snapshot, &data.name, src_dtype)?;
+        match shape.as_slice() {
+            [1, heads, capacity, head_width]
+                if axis == 2
+                    && *heads > 0
+                    && *capacity > 0
+                    && width == head_width
+                    && query_heads % heads == 0
+                    && !geometry
+                        .replace((*heads, *capacity))
+                        .is_some_and(|old| old != (*heads, *capacity)) => {}
+            [1, 1, 1, capacity]
+                if axis == 3 && geometry.is_some_and(|(_, rows)| rows == *capacity) => {}
+            _ => return None,
+        }
+    }
+    (!data_slots.contains(&end_port?.1)).then_some(())
+}
+
+/// Diagnostic only. `info` must be the live callback owner from this library.
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn nxrt_mlx_probe_runtime_prefix_reader_v1(
+    info: *const ort::OrtNodeComputeInfo,
+) -> i32 {
+    std::panic::catch_unwind(|| unsafe {
+        crate::runtime::with_live_plan(info, |plan| i32::from(plan.runtime_prefix_probe))
+            .unwrap_or(-1)
+    })
+    .unwrap_or(-1)
+}
