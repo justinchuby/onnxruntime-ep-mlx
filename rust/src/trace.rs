@@ -731,6 +731,24 @@ impl MlxTracer {
         s.copy_wrap_bytes += bytes;
     }
 
+    pub fn record_host_attention_overlay(
+        &self,
+        output: &str,
+        bytes: u64,
+        kv_read_bytes: Option<u64>,
+    ) {
+        if self.is_enabled() {
+            let mut args = Args::new()
+                .with("output", output.to_owned())
+                .with("scratch_bytes", bytes);
+            if let Some(bytes) = kv_read_bytes {
+                args = args.with("logical_kv_read_bytes", bytes);
+            }
+            self.ctx
+                .instant("mlx.host_kv_attention_overlay", "ep.state", Some(args));
+        }
+    }
+
     pub fn record_host_alias_materialization(
         &self,
         phase: &'static str,
