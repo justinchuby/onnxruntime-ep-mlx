@@ -109,10 +109,10 @@ struct SubgraphComputeInfo {
     // boundary explicit at the Plan owner and protects teardown assumptions.
     plan: Mutex<Plan>,
     host_aliases: Vec<crate::host_alias::Binding>,
-    #[cfg(all(test, feature = "compact-tail-test-probe"))]
+    #[cfg(feature = "compact-tail-test-probe")]
     split_attention: Option<crate::host_tail_probe::SplitAttention>,
-    #[cfg(all(test, feature = "compact-tail-test-probe"))]
-    bound_tail_extent: Option<crate::host_tail_probe::BoundExtent>,
+    #[cfg(feature = "compact-tail-test-probe")]
+    bound_tail_extent: std::sync::OnceLock<crate::host_tail_probe::BoundExtent>,
 }
 
 impl SubgraphComputeInfo {
@@ -141,10 +141,10 @@ impl SubgraphComputeInfo {
             } else {
                 Vec::new()
             },
-            #[cfg(all(test, feature = "compact-tail-test-probe"))]
+            #[cfg(feature = "compact-tail-test-probe")]
             split_attention: crate::host_tail_probe::SplitAttention::recognize(&plan.nodes),
-            #[cfg(all(test, feature = "compact-tail-test-probe"))]
-            bound_tail_extent: None,
+            #[cfg(feature = "compact-tail-test-probe")]
+            bound_tail_extent: Default::default(),
             plan: Mutex::new(plan),
         }))
     }
@@ -162,7 +162,7 @@ pub(crate) unsafe fn run_tail_test_fixture(
     // SAFETY: this fixture owns the live Compile callback object and presents a live test context.
     unsafe {
         let mut owner = Box::from_raw(owner);
-        owner.bound_tail_extent = Some(extent);
+        owner.bound_tail_extent.set(extent).unwrap();
         let ptr = &mut *owner as *mut SubgraphComputeInfo;
         let base = ptr.cast::<ort::OrtNodeComputeInfo>();
         let mut state = std::ptr::null_mut();
@@ -174,6 +174,53 @@ pub(crate) unsafe fn run_tail_test_fixture(
         ((*base).ReleaseState.unwrap())(base, state);
         result
     }
+}
+
+// This symbol is deliberately distinct from the production contract: the
+// staged implementation still copies the retained prefix.
+#[cfg(feature = "compact-tail-test-probe")]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn nxrt_test_query_staged_kv_tail_v1(
+    info: *const ort::OrtNodeComputeInfo,
+    input: *const std::ffi::c_char,
+    output: *const std::ffi::c_char,
+    positions: *const std::ffi::c_char,
+    extent: Option<crate::host_tail_probe::BoundExtent>,
+) -> u32 {
+    std::panic::catch_unwind(|| {
+        let Some(extent) = extent else { return 0 };
+        let Some(base) = (unsafe { info.as_ref() }) else {
+            return 0;
+        };
+        if [input, output, positions]
+            .into_iter()
+            .any(|name| name.is_null())
+            || !base.Compute.is_some_and(|callback| {
+                std::ptr::fn_addr_eq(callback, compute as unsafe extern "C" fn(_, _, _) -> _)
+            })
+        {
+            return 0;
+        }
+        // SAFETY: this live Compile result belongs to our callback, and the
+        // host supplies three non-null C strings for this call.
+        let owner = unsafe { &*info.cast::<SubgraphComputeInfo>() };
+        let names =
+            [input, output, positions].map(|name| unsafe { std::ffi::CStr::from_ptr(name) });
+        if !owner
+            .split_attention
+            .as_ref()
+            .is_some_and(|split| split.matches(names))
+        {
+            return 0;
+        }
+        let installed = owner.bound_tail_extent.get_or_init(|| extent);
+        if std::ptr::fn_addr_eq(*installed, extent) {
+            crate::host_tail_probe::MAX_DRAFT_ROWS as u32
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
 }
 
 /// Inspect this library's actual callback owner after Compile and before Run.
@@ -437,8 +484,9 @@ unsafe fn compute_body(
         let info = &*(state as *const SubgraphComputeInfo);
         let api = &*info.ort_api;
         let mut plan = info.plan.lock().unwrap_or_else(|error| error.into_inner());
-        #[cfg(all(test, feature = "compact-tail-test-probe"))]
-        if let (Some(split), Some(extent)) = (&info.split_attention, info.bound_tail_extent) {
+        #[cfg(feature = "compact-tail-test-probe")]
+        if let (Some(split), Some(&extent)) = (&info.split_attention, info.bound_tail_extent.get())
+        {
             let stream = info
                 .run_stream
                 .lock()

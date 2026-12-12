@@ -22,7 +22,7 @@ crate-type = ["cdylib"]
 [features]
 # Fault injection is available only in explicitly built integration fixtures.
 completion-test-probe = []
-# Staged compact-tail Compute is exercised only by the internal bridge fixture.
+# Explicit integration image; never exports the production compact-tail ABI.
 compact-tail-test-probe = []
 
 [dependencies]

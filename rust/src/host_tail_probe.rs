@@ -21,6 +21,8 @@ use crate::{
 pub(crate) type BoundExtent =
     unsafe extern "C" fn(*const ort::OrtKernelContext, usize, usize) -> i64;
 
+pub(crate) const MAX_DRAFT_ROWS: i32 = 2;
+
 const HALF: u32 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
 const FLOAT: u32 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
 const BOOL: u32 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL;
@@ -31,6 +33,8 @@ struct Writer {
     history: usize,
     update: usize,
     position: usize,
+    history_name: String,
+    position_name: String,
     present: OutRef,
 }
 
@@ -144,6 +148,8 @@ impl SplitAttention {
                 history: host(history)?,
                 update: host(update)?,
                 position: host(position)?,
+                history_name: history.name.clone(),
+                position_name: position.name.clone(),
                 present: present.clone(),
             })
         };
@@ -168,6 +174,18 @@ impl SplitAttention {
             query: host(q)?,
             mask: host(mask)?,
             output: y.clone(),
+        })
+    }
+
+    pub(crate) fn matches(&self, names: [&std::ffi::CStr; 3]) -> bool {
+        self.writers.iter().any(|writer| {
+            [
+                writer.history_name.as_bytes(),
+                writer.present.name.as_bytes(),
+                writer.position_name.as_bytes(),
+            ]
+            .into_iter()
+            .eq(names.map(std::ffi::CStr::to_bytes))
         })
     }
 
@@ -201,7 +219,7 @@ impl SplitAttention {
             return Err("MLX compact tail: expected batch-one BNSH queries".into());
         };
         let expected_tail = [1, *heads, *rows, *width];
-        if *rows <= 0
+        if !(1..=MAX_DRAFT_ROWS).contains(rows)
             || *rows >= *capacity
             || extents != [i64::from(*rows); 2]
             || *heads <= 0
@@ -310,6 +328,7 @@ impl SplitAttention {
             }
             occupied.push(dst);
         }
+        let _publication = crate::trace::tracer().phase("test_staged_kv_tail_publication");
         for (out, source) in outputs.iter().zip([
             tail[0].data.cast_const(),
             tail[1].data.cast_const(),

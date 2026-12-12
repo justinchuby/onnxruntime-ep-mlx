@@ -1534,7 +1534,7 @@ impl<'a> TranslationContext<'a> {
         raw
     }
 
-    #[cfg(all(test, feature = "compact-tail-test-probe"))]
+    #[cfg(feature = "compact-tail-test-probe")]
     pub(crate) fn quarantine_staged_arrays(&mut self) {
         // An unjoined command may still reference these provider-owned buffers.
         std::mem::forget(std::mem::take(&mut self.arena));
