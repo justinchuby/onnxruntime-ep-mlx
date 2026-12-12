@@ -239,12 +239,19 @@ impl SplitAttention {
         }
         // SAFETY: the evaluated contiguous boolean array owns one byte per element.
         let mask_bytes = unsafe { std::slice::from_raw_parts(mask_ptr, ctx.size_of(mask)) };
+        let tracer = crate::trace::tracer();
+        let (mut retained, mut candidate) = (0_u64, 0_u64);
         for (i, line) in mask_bytes.chunks_exact(*capacity as usize).enumerate() {
             let visible = base as usize + i % *rows as usize + 1;
             if line[..visible].iter().any(|&v| v > 1) || line[visible..].iter().any(|&v| v != 0) {
                 return Err(
                     "MLX compact tail: mask must hide future rows and unused history lanes".into(),
                 );
+            }
+            if tracer.is_enabled() {
+                let prefix = base as usize;
+                retained += line[..prefix].iter().filter(|&&b| b != 0).count() as u64;
+                candidate += line[prefix..visible].iter().filter(|&&b| b != 0).count() as u64;
             }
         }
         let scale = attr_scale(node, *width);
@@ -253,6 +260,20 @@ impl SplitAttention {
         #[cfg(not(nxrt_resources))]
         let exact = None;
         let y = if let Some(y) = exact {
+            if tracer.is_enabled() {
+                // Count shader-level loads, including repeated GQA reads, not DRAM traffic.
+                let bytes_per_visible =
+                    (*query_heads / ctx.shape_of(mask)[1]) as u64 * *width as u64 * 2;
+                for writer in &self.writers {
+                    tracer.record_exact_tail_read(
+                        &writer.history_name,
+                        base,
+                        *rows,
+                        retained * bytes_per_visible,
+                        candidate * bytes_per_visible,
+                    );
+                }
+            }
             y
         } else {
             let history_raw = history.each_ref().map(|kv| ctx.keep(kv.prefix(base)));
@@ -550,7 +571,7 @@ impl SplitPlan {
             }
             Err("MLX compact tail: could not prove device completion; staging quarantined, recreate the provider".into())
         } else {
-            result.map(Publication::publish)
+            result.map(|publication| publication.publish(self))
         };
         drop(ctx);
         plan.nodes = nodes;
@@ -560,16 +581,27 @@ impl SplitPlan {
 
 struct Publication {
     _arrays: VectorArray,
-    copies: Vec<(Host, *const u8)>,
+    copies: Vec<(String, Host, *const u8)>,
 }
 
 impl Publication {
-    fn publish(self) {
-        let _publication = crate::trace::tracer().phase("test_staged_kv_tail_publication");
-        for (out, source) in self.copies {
+    fn publish(self, split: &SplitPlan) {
+        let tracer = crate::trace::tracer();
+        let _publication = tracer.phase("test_staged_kv_tail_publication");
+        for (name, out, source) in self.copies {
             if out.bytes != 0 {
                 // SAFETY: exact sizes, synchronously live Host outputs and disjoint destinations.
                 unsafe { ptr::copy_nonoverlapping(source, out.data.cast(), out.bytes) };
+                if tracer.is_enabled()
+                    && split.attention.iter().any(|attention| {
+                        attention
+                            .writers
+                            .iter()
+                            .any(|writer| writer.present.name == name)
+                    })
+                {
+                    tracer.record_compact_tail_write(&name, out.shape[2], out.bytes);
+                }
             }
         }
     }
@@ -619,7 +651,7 @@ fn prepare_outputs(
             );
         }
         occupied.push(dst);
-        copies.push((out, source));
+        copies.push((output.name.clone(), out, source));
     }
     Ok(Publication {
         _arrays: arrays,

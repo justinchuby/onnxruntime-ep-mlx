@@ -789,6 +789,43 @@ impl MlxTracer {
         }
     }
 
+    #[cfg(feature = "compact-tail-test-probe")]
+    pub(crate) fn record_exact_tail_read(
+        &self,
+        input: &str,
+        base: i32,
+        rows: i32,
+        logical_history_bytes: u64,
+        logical_candidate_bytes: u64,
+    ) {
+        self.ctx.instant(
+            "mlx.test_exact_tail_read",
+            "ep.input",
+            Some(
+                Args::new()
+                    .with("input", input.to_owned())
+                    .with("base", i64::from(base))
+                    .with("rows", i64::from(rows))
+                    .with("logical_history_bytes", logical_history_bytes)
+                    .with("logical_candidate_bytes", logical_candidate_bytes)
+                    .with("history_copy_bytes", 0_u64),
+            ),
+        );
+    }
+
+    #[cfg(feature = "compact-tail-test-probe")]
+    pub(crate) fn record_compact_tail_write(&self, output: &str, rows: i32, bytes: usize) {
+        self.ctx.instant(
+            "mlx.test_compact_tail_write",
+            "ep.output",
+            Some(
+                Args::new()
+                    .with("output", output.to_owned())
+                    .with("rows", i64::from(rows))
+                    .with("bytes", bytes as u64),
+            ),
+        );
+    }
     /// **Memory view + timing** — record one boundary output copy-out: whether it was a delta
     /// write (new-rows-only, the shared-KV win) or a full copy, the bytes moved, and the copy
     /// wall time. Folds into the summary (`copy` phase + delta/full split); emits a
