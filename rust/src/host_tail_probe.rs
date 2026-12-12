@@ -12,7 +12,7 @@ use crate::{
         MlxError, NodeDesc, OutRef, Plan, ScatterPosition, Src, TensorRef, TranslationContext,
         ort_status, read_ctx_input_value, read_ort_tensor_metadata,
     },
-    mlx::Array,
+    mlx::{Array, VectorArray},
     ops::attention::{attr_scale, retained_tail_attention},
     resources::OperationResources,
     sys::{mlx, ort},
@@ -25,13 +25,15 @@ pub(crate) const MAX_DRAFT_ROWS: i32 = 2;
 
 const HALF: u32 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
 const FLOAT: u32 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+#[cfg(test)]
 const BOOL: u32 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL;
 const I32: u32 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32;
 const I64: u32 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
 
 struct Writer {
     history: usize,
-    update: usize,
+    indices: TensorRef,
+    update: TensorRef,
     position: usize,
     history_name: String,
     position_name: String,
@@ -41,17 +43,22 @@ struct Writer {
 pub(crate) struct SplitAttention {
     writers: [Writer; 2],
     attention: usize,
-    query: usize,
-    mask: usize,
+    skipped: [usize; 4],
+    query: TensorRef,
+    mask: TensorRef,
     output: OutRef,
 }
 
 impl SplitAttention {
-    pub(crate) fn recognize(nodes: &[NodeDesc]) -> Option<Self> {
+    fn recognize(
+        nodes: &[NodeDesc],
+        attention: usize,
+        producers: &HashMap<&str, usize>,
+        uses: &HashMap<&str, Vec<usize>>,
+    ) -> Option<Self> {
         let host = |port: &TensorRef| {
             (port.source == Src::CtxInput && !port.constant).then_some(port.ctx_index)
         };
-        let attention = nodes.len().checked_sub(1)?;
         let node = &nodes[attention];
         let [q, k, v, mask] = node.inputs.as_slice() else {
             return None;
@@ -62,7 +69,6 @@ impl SplitAttention {
         if !node.domain.is_empty()
             || node.op_type != "Attention"
             || node.since_version < 23
-            || !y.external
             || y.otype != FLOAT
             || !node.ints.iter().all(|(key, value)| {
                 matches!(
@@ -77,30 +83,13 @@ impl SplitAttention {
         {
             return None;
         }
-        let producers: HashMap<_, _> = nodes
-            .iter()
-            .enumerate()
-            .flat_map(|(i, n)| n.outputs.iter().map(move |o| (o.name.as_str(), i)))
-            .collect();
         let producer = |port: &TensorRef| {
             (port.source == Src::Intermediate).then_some(())?;
             producers.get(port.name.as_str()).copied()
         };
-        let exclusive = |name: &str, consumer: usize, slot: usize| {
-            nodes
-                .iter()
-                .enumerate()
-                .flat_map(|(i, n)| {
-                    n.inputs
-                        .iter()
-                        .enumerate()
-                        .filter(move |(_, p)| p.name == name)
-                        .map(move |(j, _)| (i, j))
-                })
-                .eq([(consumer, slot)])
-        };
-        let mut accounted = HashSet::from([attention]);
-        let mut trace_writer = |port: &TensorRef, slot| {
+        let exclusive =
+            |name: &str, consumer| uses.get(name).is_some_and(|u| u.as_slice() == [consumer]);
+        let trace_writer = |port: &TensorRef| {
             let cast = producer(port)?;
             let n = &nodes[cast];
             let [present] = n.inputs.as_slice() else {
@@ -114,7 +103,7 @@ impl SplitAttention {
                 || n.ints.get("to") != Some(&i64::from(FLOAT))
                 || fp32.external
                 || fp32.otype != FLOAT
-                || !exclusive(&fp32.name, attention, slot)
+                || !exclusive(&fp32.name, attention)
             {
                 return None;
             }
@@ -126,53 +115,34 @@ impl SplitAttention {
             let [present] = n.outputs.as_slice() else {
                 return None;
             };
-            let Some(ScatterPosition::PairedFullBnsh(position)) = n.scatter_slot.as_deref() else {
+            let Some(ScatterPosition::FullBnsh(position)) = n.scatter_slot.as_deref() else {
                 return None;
             };
-            if !present.external || present.otype != HALF || !exclusive(&present.name, cast, 0) {
+            if !present.external || present.otype != HALF || !exclusive(&present.name, cast) {
                 return None;
             }
-            let expand = producer(indices)?;
-            let [view, extent] = nodes[expand].inputs.as_slice() else {
-                return None;
-            };
-            for index in [expand, producer(view)?, producer(extent)?] {
-                // These links are already proven by PairedFullBnsh; none may be a liveout.
-                if nodes[index].outputs.iter().any(|o| o.external) {
-                    return None;
-                }
-                accounted.insert(index);
-            }
-            accounted.extend([scatter, cast]);
-            Some(Writer {
+            let writer = Writer {
                 history: host(history)?,
-                update: host(update)?,
+                indices: indices.clone(),
+                update: update.clone(),
                 position: host(position)?,
                 history_name: history.name.clone(),
                 position_name: position.name.clone(),
                 present: present.clone(),
-            })
+            };
+            (scatter < cast && cast < attention).then_some((writer, scatter, cast))
         };
-        let writers = [trace_writer(k, 1)?, trace_writer(v, 2)?];
-        if accounted.len() != nodes.len()
-            || writers[0].position != writers[1].position
-            || nodes.iter().any(|n| !n.subgraphs.is_empty())
-        {
-            return None;
-        }
-        let distinct = [
-            writers[0].present.ctx_index,
-            writers[1].present.ctx_index,
-            y.ctx_index,
-        ];
-        if distinct.into_iter().collect::<HashSet<_>>().len() != 3 {
+        let (key, ks, kc) = trace_writer(k)?;
+        let (value, vs, vc) = trace_writer(v)?;
+        if key.position != value.position || key.present.ctx_index == value.present.ctx_index {
             return None;
         }
         Some(Self {
-            writers,
+            writers: [key, value],
             attention,
-            query: host(q)?,
-            mask: host(mask)?,
+            skipped: [ks, kc, vs, vc],
+            query: q.clone(),
+            mask: mask.clone(),
             output: y.clone(),
         })
     }
@@ -189,14 +159,13 @@ impl SplitAttention {
         })
     }
 
-    pub(crate) fn try_run(&self, plan: &mut Plan, call: &Invocation<'_>) -> Result<bool, MlxError> {
-        let extents = self
-            .writers
-            .each_ref()
-            .map(|w| unsafe { (call.extent)(call.context, w.present.ctx_index, 2) });
-        if extents == [-1, -1] {
-            return Ok(false);
-        }
+    fn encode(
+        &self,
+        node: &NodeDesc,
+        ctx: &mut TranslationContext<'_>,
+        call: &Invocation<'_>,
+        extents: [i64; 2],
+    ) -> Result<(), MlxError> {
         let read = |slot| call.input(slot);
         let history = [
             read(self.writers[0].history)?,
@@ -205,20 +174,24 @@ impl SplitAttention {
         let [1, heads, capacity, width] = history[0].shape.as_slice() else {
             return Err("MLX compact tail: expected batch-one BNSH history".into());
         };
-        if extents
-            .iter()
-            .all(|&e| e == -1 || e == i64::from(*capacity))
-        {
-            return Ok(false);
-        }
-        let q = read(self.query)?;
-        let tail = [read(self.writers[0].update)?, read(self.writers[1].update)?];
-        let mask = read(self.mask)?;
+        let q = ctx.resolve(&self.query)?;
+        let tail = [
+            ctx.resolve(&self.writers[0].update)?,
+            ctx.resolve(&self.writers[1].update)?,
+        ];
+        let mask = ctx.resolve(&self.mask)?;
         let pos = read(self.writers[0].position)?;
-        let [1, query_heads, rows, q_width] = q.shape.as_slice() else {
+        let q_shape = ctx.shape_of(q);
+        let [1, query_heads, rows, q_width] = q_shape.as_slice() else {
             return Err("MLX compact tail: expected batch-one BNSH queries".into());
         };
         let expected_tail = [1, *heads, *rows, *width];
+        for writer in &self.writers {
+            let indices = ctx.resolve(&writer.indices)?;
+            if ctx.shape_of(indices) != expected_tail {
+                return Err("MLX compact tail: broadcast indices must cover both FP16 K/V candidates exactly".into());
+            }
+        }
         if !(1..=MAX_DRAFT_ROWS).contains(rows)
             || *rows >= *capacity
             || extents != [i64::from(*rows); 2]
@@ -226,13 +199,13 @@ impl SplitAttention {
             || *query_heads <= 0
             || query_heads % heads != 0
             || width != q_width
-            || q.dtype != FLOAT
+            || ctx.dtype_of(q) != mlx::mlx_dtype__MLX_FLOAT32
             || history
                 .iter()
                 .any(|kv| kv.shape != history[0].shape || kv.dtype != HALF)
-            || tail
-                .iter()
-                .any(|kv| kv.shape != expected_tail || kv.dtype != HALF)
+            || tail.iter().any(|&kv| {
+                ctx.shape_of(kv) != expected_tail || ctx.dtype_of(kv) != mlx::mlx_dtype__MLX_FLOAT16
+            })
             || pos.shape != [1, *rows]
             || !matches!(pos.dtype, I32 | I64)
         {
@@ -253,13 +226,20 @@ impl SplitAttention {
             .filter(|&b| b > 0 && b <= capacity - rows)
             .filter(|&b| positions.iter().copied().eq(i64::from(b)..i64::from(b) + i64::from(*rows)))
             .ok_or("MLX compact tail: positions must give a nonempty retained prefix and a contiguous draft within capacity")?;
-        if mask.dtype != BOOL
-            || !matches!(mask.shape.as_slice(),
+        if ctx.dtype_of(mask) != mlx::mlx_dtype__MLX_BOOL
+            || !matches!(ctx.shape_of(mask).as_slice(),
             [1, mh, mr, mk] if (*mh == 1 || mh == query_heads) && mr == rows && mk == capacity)
         {
             return Err("MLX compact tail: use a full-capacity boolean attention mask".into());
         }
-        for (i, line) in mask.as_bytes().chunks_exact(*capacity as usize).enumerate() {
+        let mask = ctx.contiguous_eval(mask)?;
+        let mask_ptr = ctx.host_ptr(mask);
+        if mask_ptr.is_null() {
+            return Err("MLX compact tail: evaluated boolean mask is not Host-readable".into());
+        }
+        // SAFETY: the evaluated contiguous boolean array owns one byte per element.
+        let mask_bytes = unsafe { std::slice::from_raw_parts(mask_ptr, ctx.size_of(mask)) };
+        for (i, line) in mask_bytes.chunks_exact(*capacity as usize).enumerate() {
             let visible = base as usize + i % *rows as usize + 1;
             if line[..visible].iter().any(|&v| v > 1) || line[visible..].iter().any(|&v| v != 0) {
                 return Err(
@@ -267,80 +247,285 @@ impl SplitAttention {
                 );
             }
         }
-        let scale = attr_scale(&plan.nodes[self.attention], *width);
+        let history_raw = history.each_ref().map(|kv| ctx.keep(kv.prefix(base)));
+        let y = retained_tail_attention(
+            ctx,
+            q,
+            history_raw,
+            tail,
+            mask,
+            (&positions, *capacity),
+            attr_scale(node, *width),
+        )?;
+        for (writer, candidate) in self.writers.iter().zip(tail) {
+            ctx.bind(&writer.present, candidate);
+        }
+        ctx.bind(&self.output, y);
+        Ok(())
+    }
+}
+
+pub(crate) struct SplitPlan {
+    attention: Vec<SplitAttention>,
+    skipped: HashSet<usize>,
+    inputs: Vec<usize>,
+}
+
+impl SplitPlan {
+    pub(crate) fn recognize(nodes: &[NodeDesc]) -> Option<Self> {
+        let writers = nodes
+            .iter()
+            .filter(|node| {
+                matches!(
+                    node.scatter_slot.as_deref(),
+                    Some(ScatterPosition::FullBnsh(_))
+                )
+            })
+            .count();
+        if writers == 0 {
+            log::debug!(
+                "staged KV tail: no proven full BNSH writers in {} nodes",
+                nodes.len()
+            );
+            return None;
+        }
+        let mut producers = HashMap::new();
+        let mut uses = HashMap::<_, Vec<_>>::new();
+        let mut inputs = HashSet::new();
+        let mut output_slots = HashSet::new();
+        for (i, node) in nodes.iter().enumerate() {
+            if !node.subgraphs.is_empty() {
+                log::debug!(
+                    "staged KV tail: opaque subgraphs of {}::{} at position {i} prevent staging {writers} writers",
+                    node.domain,
+                    node.op_type
+                );
+                return None;
+            }
+            for output in &node.outputs {
+                if output.name.is_empty() && !output.external {
+                    continue;
+                }
+                if producers.insert(output.name.as_str(), i).is_some()
+                    || (output.external && !output_slots.insert(output.ctx_index))
+                {
+                    return None;
+                }
+            }
+            node.visit_runtime_dependencies(&mut |port| {
+                uses.entry(port.name.as_str()).or_default().push(i);
+                if port.source == Src::CtxInput {
+                    inputs.insert(port.ctx_index);
+                }
+            });
+        }
+        let attention: Vec<_> = (0..nodes.len())
+            .filter_map(|index| SplitAttention::recognize(nodes, index, &producers, &uses))
+            .collect();
+        let mut skipped = HashSet::new();
+        if attention.is_empty()
+            || attention
+                .iter()
+                .flat_map(|split| split.skipped)
+                .any(|i| !skipped.insert(i))
+            || attention.len() * 2 != writers
+        {
+            log::debug!(
+                "staged KV tail: {} exclusive split Attention pairs do not cover {writers} full BNSH writers",
+                attention.len()
+            );
+            return None;
+        }
+        let selected: HashSet<_> = attention.iter().map(|split| split.attention).collect();
+        for (i, node) in nodes.iter().enumerate() {
+            if !skipped.contains(&i)
+                && !selected.contains(&i)
+                && crate::registry::semantic_state(node)
+                    != crate::registry::SemanticState::Stateless
+            {
+                log::debug!(
+                    "staged KV tail: unaudited ordinary node {}::{} at position {i} prevents staging {writers} writers",
+                    node.domain,
+                    node.op_type
+                );
+                return None;
+            }
+        }
+        let visible = |port: &TensorRef, consumer| match port.source {
+            Src::CtxInput => !port.constant,
+            Src::Intermediate => producers
+                .get(port.name.as_str())
+                .is_some_and(|&i| i < consumer && !skipped.contains(&i)),
+            _ => false,
+        };
+        if attention.iter().any(|s| {
+            !visible(&s.query, s.attention)
+                || !visible(&s.mask, s.attention)
+                || s.writers
+                    .iter()
+                    .any(|w| !visible(&w.update, s.attention) || !visible(&w.indices, s.attention))
+        }) {
+            return None;
+        }
+        let mut inputs: Vec<_> = inputs.into_iter().collect();
+        inputs.sort_unstable();
+        Some(Self {
+            attention,
+            skipped,
+            inputs,
+        })
+    }
+
+    pub(crate) fn matches(&self, names: [&std::ffi::CStr; 3]) -> bool {
+        self.attention.iter().any(|split| split.matches(names))
+    }
+
+    pub(crate) fn try_run(&self, plan: &mut Plan, call: &Invocation<'_>) -> Result<bool, MlxError> {
+        let mut compact = Vec::with_capacity(self.attention.len());
+        for split in &self.attention {
+            let extents = split
+                .writers
+                .each_ref()
+                .map(|w| unsafe { (call.extent)(call.context, w.present.ctx_index, 2) });
+            let is_compact = if extents == [-1; 2] {
+                false
+            } else {
+                let history = call.input(split.writers[0].history)?;
+                let [1, _, capacity, _] = history.shape.as_slice() else {
+                    return Err("MLX compact tail: expected batch-one BNSH history".into());
+                };
+                extents
+                    .iter()
+                    .any(|&e| e != -1 && e != i64::from(*capacity))
+            };
+            compact.push(is_compact.then_some(extents));
+        }
+        if compact.iter().all(Option::is_none) {
+            return Ok(false);
+        }
+        if compact.iter().any(Option::is_none) {
+            return Err("MLX compact tail: bind both exact draft-sized outputs for every selected Attention or use full outputs for the whole partition".into());
+        }
+        let occupied = self
+            .inputs
+            .iter()
+            .map(|&slot| call.input(slot).map(|input| input.range()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let nodes = std::mem::take(&mut plan.nodes);
         let mut ctx =
             TranslationContext::new(plan, call.api, call.context, call.stream, call.resources);
-        let history_raw = history.each_ref().map(|kv| ctx.keep(kv.prefix(base)));
-        let tail_raw = tail
-            .each_ref()
-            .map(|kv| ctx.keep(kv.stage(mlx::mlx_dtype__MLX_FLOAT16)));
-        let q_raw = ctx.keep(q.stage(mlx::mlx_dtype__MLX_FLOAT32));
-        let mask_raw = ctx.keep(mask.stage(mlx::mlx_dtype__MLX_BOOL));
-        let y = retained_tail_attention(
-            &mut ctx,
-            q_raw,
-            history_raw,
-            tail_raw,
-            mask_raw,
-            (&positions, *capacity),
-            scale,
-        )?;
-        let result = ctx.contiguous_eval(y);
-        if unsafe { mlx::mlx_synchronize(call.stream) } != 0 {
+        ctx.stage_compact_runtime_inputs();
+        let result = (|| {
+            let mut selected = self
+                .attention
+                .iter()
+                .zip(compact.into_iter().flatten())
+                .peekable();
+            for (index, node) in nodes.iter().enumerate() {
+                if let Some((split, extents)) = selected.next_if(|(s, _)| s.attention == index) {
+                    let _split = crate::trace::tracer().phase("test_staged_kv_tail_attention");
+                    split
+                        .encode(node, &mut ctx, call, extents)
+                        .map_err(|error| {
+                            format!("staged Attention output '{}': {error}", split.output.name)
+                        })?;
+                } else if self.skipped.contains(&index) {
+                    let _elision =
+                        crate::trace::tracer().phase("test_staged_kv_tail_skip_scatter_cast");
+                } else {
+                    crate::registry::translate(&mut ctx, node).map_err(|error| {
+                        format!(
+                            "MLX compact tail: ordinary node #{index} {}::{}: {error}",
+                            node.domain, node.op_type
+                        )
+                    })?;
+                }
+            }
+            ctx.require_functional_compact_outputs()?;
+            prepare_outputs(&mut ctx, &nodes, call, occupied)
+        })();
+        let result = if unsafe { mlx::mlx_synchronize(call.stream) } != 0 {
             ctx.quarantine_staged_arrays();
-            return Err("MLX compact tail: could not prove device completion; staging quarantined, recreate the provider".into());
+            if let Ok(publication) = result {
+                std::mem::forget(publication);
+            }
+            Err("MLX compact tail: could not prove device completion; staging quarantined, recreate the provider".into())
+        } else {
+            result.map(Publication::publish)
+        };
+        drop(ctx);
+        plan.nodes = nodes;
+        result.map(|()| true)
+    }
+}
+
+struct Publication {
+    _arrays: VectorArray,
+    copies: Vec<(Host, *const u8)>,
+}
+
+impl Publication {
+    fn publish(self) {
+        let _publication = crate::trace::tracer().phase("test_staged_kv_tail_publication");
+        for (out, source) in self.copies {
+            if out.bytes != 0 {
+                // SAFETY: exact sizes, synchronously live Host outputs and disjoint destinations.
+                unsafe { ptr::copy_nonoverlapping(source, out.data.cast(), out.bytes) };
+            }
         }
-        let y = result?;
-        let y_ptr = ctx.host_ptr(y);
-        if y_ptr.is_null()
-            || ctx.shape_of(y) != q.shape
-            || ctx.dtype_of(y) != mlx::mlx_dtype__MLX_FLOAT32
+    }
+}
+
+fn prepare_outputs(
+    ctx: &mut TranslationContext<'_>,
+    nodes: &[NodeDesc],
+    call: &Invocation<'_>,
+    mut occupied: Vec<Range<usize>>,
+) -> Result<Publication, MlxError> {
+    let mut arrays = VectorArray::new();
+    let external: Vec<_> = nodes
+        .iter()
+        .flat_map(|n| &n.outputs)
+        .filter(|o| o.external)
+        .collect();
+    for output in &external {
+        let value = ctx
+            .env_get(&output.name)
+            .ok_or_else(|| format!("MLX compact tail: missing output '{}'", output.name))?;
+        let value = ctx.boundary_array(output, value)?;
+        arrays.append(ctx.contiguous(value)?);
+    }
+    crate::mlx::eval(&arrays)?;
+    let mut copies = Vec::with_capacity(external.len());
+    for (index, output) in external.into_iter().enumerate() {
+        let array = arrays.get(index);
+        let out = call.output(output, &ctx.shape_of(array.as_raw()))?;
+        let source = array.data_bytes();
+        if array.size().checked_mul(array.itemsize()) != Some(out.bytes)
+            || (out.bytes != 0 && source.is_null())
+        {
+            return Err(format!(
+                "MLX compact tail: incompatible evaluated storage for '{}'",
+                output.name
+            ));
+        }
+        let dst = out.range();
+        if out.bytes != 0
+            && occupied
+                .iter()
+                .any(|r| !r.is_empty() && r.start < dst.end && dst.start < r.end)
         {
             return Err(
-                "MLX compact tail: evaluated attention output had unexpected geometry".into(),
+                "MLX compact tail: bind disjoint Host outputs that do not alias any input".into(),
             );
         }
-        let outputs = [
-            call.output(&self.writers[0].present, &expected_tail)?,
-            call.output(&self.writers[1].present, &expected_tail)?,
-            call.output(&self.output, &q.shape)?,
-        ];
-        let inputs = [
-            &history[0],
-            &history[1],
-            &tail[0],
-            &tail[1],
-            &q,
-            &mask,
-            &pos,
-        ];
-        let mut occupied: Vec<_> = inputs.iter().map(|t| t.range()).collect();
-        for output in &outputs {
-            let dst = output.range();
-            if occupied
-                .iter()
-                .any(|r| r.start < dst.end && dst.start < r.end)
-            {
-                return Err(
-                    "MLX compact tail: bind disjoint Host outputs that do not alias any input"
-                        .into(),
-                );
-            }
-            occupied.push(dst);
-        }
-        let _publication = crate::trace::tracer().phase("test_staged_kv_tail_publication");
-        for (out, source) in outputs.iter().zip([
-            tail[0].data.cast_const(),
-            tail[1].data.cast_const(),
-            y_ptr.cast(),
-        ]) {
-            // SAFETY: all exact bounds, dtypes and disjointness were checked before the first write.
-            unsafe {
-                ptr::copy_nonoverlapping(source.cast::<u8>(), out.data.cast::<u8>(), out.bytes)
-            };
-        }
-        Ok(true)
+        occupied.push(dst);
+        copies.push((out, source));
     }
+    Ok(Publication {
+        _arrays: arrays,
+        copies,
+    })
 }
 
 pub(crate) struct Invocation<'a> {
@@ -371,7 +556,10 @@ impl Invocation<'_> {
                     &mut value,
                 )
             },
-            "bind exact MLX compact tail shape",
+            &format!(
+                "bind exact MLX output '{}' for compact-tail invocation",
+                output.name
+            ),
         )?;
         let host = self.host(value, true)?;
         if host.shape != shape || host.dtype != output.otype {
@@ -407,19 +595,13 @@ impl Invocation<'_> {
             .map(i32::try_from)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| "MLX compact tail: tensor dimension exceeds Metal limits")?;
-        let itemsize = match dtype {
-            HALF => 2,
-            FLOAT | I32 => 4,
-            BOOL => 1,
-            I64 => 8,
-            _ => return Err("MLX compact tail: unsupported Host tensor dtype".into()),
-        };
         let bytes = shape
             .iter()
-            .try_fold(itemsize, |n: usize, &d| {
-                n.checked_mul(usize::try_from(d).ok()?)
+            .try_fold(1usize, |n, &d| n.checked_mul(usize::try_from(d).ok()?))
+            .and_then(|n| {
+                onnx_runtime_ir::DataType::from_onnx(dtype as i32)?.checked_storage_bytes(n)
             })
-            .filter(|&n| n > 0 && n <= isize::MAX as usize)
+            .filter(|&n| n <= isize::MAX as usize)
             .ok_or("MLX compact tail: invalid Host tensor byte extent")?;
         let mut data = ptr::null_mut();
         let status = unsafe {
@@ -433,7 +615,7 @@ impl Invocation<'_> {
             }
         };
         ort_status(self.api, status, "access compact tail Host bytes")?;
-        if data.is_null() || (data as usize).checked_add(bytes).is_none() {
+        if (bytes != 0 && data.is_null()) || (data as usize).checked_add(bytes).is_none() {
             return Err("MLX compact tail: invalid Host data pointer or extent".into());
         }
         Ok(Host {
@@ -459,12 +641,11 @@ impl Host {
     }
 
     fn as_bytes(&self) -> &[u8] {
+        if self.bytes == 0 {
+            return &[];
+        }
         // SAFETY: the live Host tensor owns the checked dense byte range for this Compute.
         unsafe { std::slice::from_raw_parts(self.data.cast(), self.bytes) }
-    }
-
-    fn stage(&self, dtype: mlx::mlx_dtype) -> Array {
-        Array::from_data(self.data.cast_const(), &self.shape, dtype)
     }
 
     fn prefix(&self, base: i32) -> Array {
@@ -703,8 +884,15 @@ mod tests {
         extra.inputs = vec![plan.nodes[7].inputs[0].clone()];
         extra.op_type = "Identity".into();
         extra.outputs[0].name = "extra".into();
+        extra.outputs[0].external = false;
         plan.nodes.insert(9, extra);
-        assert!(SplitAttention::recognize(&plan.nodes).is_none());
+        assert!(SplitPlan::recognize(&plan.nodes).is_none());
+        let mut opaque = compiled_plan();
+        let mut unknown = opaque.nodes[0].clone();
+        unknown.op_type = "FixtureOpaque".into();
+        unknown.outputs[0].name = "opaque_result".into();
+        opaque.nodes.insert(0, unknown);
+        assert!(SplitPlan::recognize(&opaque.nodes).is_none());
         for (mut run, cause) in [
             (
                 {
@@ -735,6 +923,14 @@ mod tests {
                     let mut run = Fixture::new(true);
                     run.outputs[1].dtype = I32;
                     run.outputs[1].bytes.resize(2 * 2 * 64 * 4, 0xa7);
+                    run
+                },
+                "wrong bound shape or dtype",
+            ),
+            (
+                {
+                    let mut run = Fixture::new(true);
+                    run.outputs[2].dtype = I32;
                     run
                 },
                 "wrong bound shape or dtype",

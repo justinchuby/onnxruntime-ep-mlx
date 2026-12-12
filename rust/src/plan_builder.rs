@@ -102,7 +102,7 @@ pub(crate) unsafe fn build_plan(
 }
 
 fn recognize_scatter_slots(nodes: &mut [NodeDesc], graph: &Graph, ids: &HashMap<String, ValueId>) {
-    let pairs = paired_full_bnsh_writes(nodes, graph, ids);
+    let full_writes = full_bnsh_writes(nodes, graph, ids);
     // Unsqueeze changes the index layout, not its scalar value. Preserve a
     // direct Host source when Expand is fed by that common layout-only view.
     let unsqueezed: HashMap<_, _> = nodes
@@ -133,8 +133,8 @@ fn recognize_scatter_slots(nodes: &mut [NodeDesc], graph: &Graph, ids: &HashMap<
         })
         .collect();
     for (index, node) in nodes.iter_mut().enumerate() {
-        if let Some(position) = pairs.get(&index) {
-            node.scatter_slot = Some(Box::new(ScatterPosition::PairedFullBnsh(position.clone())));
+        if let Some(position) = full_writes.get(&index) {
+            node.scatter_slot = Some(Box::new(ScatterPosition::FullBnsh(position.clone())));
             continue;
         }
         if node.domain.is_empty()
@@ -152,9 +152,9 @@ fn recognize_scatter_slots(nodes: &mut [NodeDesc], graph: &Graph, ids: &HashMap<
     }
 }
 
-/// Prove paired writers, not their consumers or the safety of lending Host memory.
+/// Prove a full writer independently of its eventual Attention consumer.
 /// The legacy scalar hint stays available, but must never serve as this proof.
-fn paired_full_bnsh_writes(
+fn full_bnsh_writes(
     nodes: &[NodeDesc],
     graph: &Graph,
     ids: &HashMap<String, ValueId>,
@@ -207,7 +207,7 @@ fn paired_full_bnsh_writes(
         let [shape_input] = shape.inputs.as_slice() else {
             return None;
         };
-        if shape_input.name != updates.name || !shape.ints.is_empty() {
+        if !shape.ints.is_empty() {
             return None;
         }
         let unsqueeze = producer(index_view, "Unsqueeze")?;
@@ -232,6 +232,7 @@ fn paired_full_bnsh_writes(
         let past = *ids.get(&history.name)?;
         let out = *ids.get(&present.name)?;
         let update = *ids.get(&updates.name)?;
+        let shape_source = *ids.get(&shape_input.name)?;
         let pos = *ids.get(&position.name)?;
         let writer = graph.value(out).producer?;
         if graph.uses(past) != [(writer, 0)] || graph.outputs.contains(&past) {
@@ -248,7 +249,8 @@ fn paired_full_bnsh_writes(
         let hs = past.tensor_shape()?;
         let us = update.tensor_shape()?;
         let ps = pos_meta.tensor_shape()?;
-        if graph.value(out).tensor_shape()? != hs {
+        if graph.value(out).tensor_shape()? != hs || graph.value(shape_source).tensor_shape()? != us
+        {
             return None;
         }
         let (
@@ -271,22 +273,12 @@ fn paired_full_bnsh_writes(
             && heads == uh
             && width == uw
             && rows == pos_rows)
-            .then(|| (pos, hs.clone(), position.clone()))
+            .then(|| position.clone())
     };
-    let mut groups = HashMap::<_, Vec<_>>::new();
-    for (index, node) in nodes.iter().enumerate() {
-        if let Some((pos, shape, position)) = prove(node) {
-            groups
-                .entry(pos)
-                .or_default()
-                .push((index, shape, position));
-        }
-    }
-    groups
-        .into_values()
-        .filter(|group| matches!(&group[..], [(_, a, _), (_, b, _)] if a == b))
-        .flatten()
-        .map(|(index, _, position)| (index, position))
+    nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(index, node)| Some((index, prove(node)?)))
         .collect()
 }
 
@@ -1467,23 +1459,23 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn compiled_scatter_plan_distinguishes_paired_full_writes_from_scalar_hints() {
-        for (heads, axes, shape, reader, paired) in [
-            (2, [1, 3], "update_v", false, true),
-            (2, [-1, -3], "update_v", false, true),
-            (1, [1, 3], "update_v", false, false),
-            (2, [0, 3], "update_v", false, false),
-            (2, [1, 3], "update_k", false, false),
-            (2, [1, 3], "update_v", true, false),
+    fn compiled_scatter_plan_distinguishes_full_writes_from_scalar_hints() {
+        for (heads, axes, shape, reader, full) in [
+            (2, [1, 3], "update_v", false, [true, true]),
+            (2, [-1, -3], "update_v", false, [true, true]),
+            (1, [1, 3], "update_v", false, [true, false]),
+            (2, [0, 3], "update_v", false, [false, false]),
+            (2, [1, 3], "update_k", false, [true, true]),
+            (2, [1, 3], "update_v", true, [true, false]),
         ] {
             let plan = paired_scatter_test_plan(heads, axes, shape, reader);
-            for scatter in &plan.nodes[5..7] {
+            for (scatter, full) in plan.nodes[5..7].iter().zip(full) {
                 assert_eq!(
                     matches!(
                         scatter.scatter_slot.as_deref(),
-                        Some(ScatterPosition::PairedFullBnsh(_))
+                        Some(ScatterPosition::FullBnsh(_))
                     ),
-                    paired
+                    full
                 );
                 let mut positions = 0;
                 scatter.visit_runtime_dependencies(&mut |input| {

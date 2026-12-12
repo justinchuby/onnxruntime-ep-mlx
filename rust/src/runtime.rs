@@ -110,7 +110,7 @@ struct SubgraphComputeInfo {
     plan: Mutex<Plan>,
     host_aliases: Vec<crate::host_alias::Binding>,
     #[cfg(feature = "compact-tail-test-probe")]
-    split_attention: Option<crate::host_tail_probe::SplitAttention>,
+    split_attention: Option<crate::host_tail_probe::SplitPlan>,
     #[cfg(feature = "compact-tail-test-probe")]
     bound_tail_extent: std::sync::OnceLock<crate::host_tail_probe::BoundExtent>,
 }
@@ -142,7 +142,9 @@ impl SubgraphComputeInfo {
                 Vec::new()
             },
             #[cfg(feature = "compact-tail-test-probe")]
-            split_attention: crate::host_tail_probe::SplitAttention::recognize(&plan.nodes),
+            split_attention: (!plan.requires_cpu_stream)
+                .then(|| crate::host_tail_probe::SplitPlan::recognize(&plan.nodes))
+                .flatten(),
             #[cfg(feature = "compact-tail-test-probe")]
             bound_tail_extent: Default::default(),
             plan: Mutex::new(plan),

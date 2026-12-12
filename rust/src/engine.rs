@@ -255,13 +255,13 @@ pub struct NodeDesc {
 #[derive(Clone)]
 pub(crate) enum ScatterPosition {
     SingleRowHint(TensorRef),
-    PairedFullBnsh(TensorRef),
+    FullBnsh(TensorRef),
 }
 
 impl ScatterPosition {
     fn source_mut(&mut self) -> &mut TensorRef {
         match self {
-            Self::SingleRowHint(source) | Self::PairedFullBnsh(source) => source,
+            Self::SingleRowHint(source) | Self::FullBnsh(source) => source,
         }
     }
 }
@@ -269,7 +269,7 @@ impl ScatterPosition {
 impl NodeDesc {
     pub(crate) fn scatter_position(&self) -> Option<&TensorRef> {
         match self.scatter_slot.as_deref()? {
-            ScatterPosition::SingleRowHint(source) | ScatterPosition::PairedFullBnsh(source) => {
+            ScatterPosition::SingleRowHint(source) | ScatterPosition::FullBnsh(source) => {
                 Some(source)
             }
         }
@@ -1083,12 +1083,15 @@ pub(crate) fn initializer_array(
     data: *const c_void,
     shape: &[i32],
     dtype: mlxsys::mlx_dtype,
+    retain_backing: bool,
 ) -> Array {
-    if !crate::device::enabled() {
+    if !retain_backing && !crate::device::enabled() {
         return Array::from_data_managed(data, shape, dtype);
     }
     // Lazy device outputs can outlive the plan that originally owned the initializer.
-    if let Some(storage) = input.init.as_ref().and_then(|init| init.owned.as_ref()) {
+    if let Some(storage) = input.init.as_ref().and_then(|init| init.owned.as_ref())
+        && (!retain_backing || std::ptr::eq(data, storage.as_ptr().cast()))
+    {
         Array::from_owned_data(storage.clone(), shape, dtype)
     } else {
         Array::from_data(data, shape, dtype)
@@ -1252,6 +1255,8 @@ pub struct TranslationContext<'a> {
     scatter_validation: Option<Vec<(mlxsys::mlx_array, i64)>>,
     patched_alias_outputs: HashSet<String>,
     borrowed_runtime_inputs: bool,
+    #[cfg(feature = "compact-tail-test-probe")]
+    stage_compact_runtime_inputs: bool,
     pub(crate) host_alias_publication: crate::host_alias::Publication,
     /// True while translating inside the GENERAL compiled-subgraph closure trace. In this mode the
     /// dynamic inputs are shapeless tracer placeholders with no host data, so any mid-graph host eval
@@ -1312,6 +1317,8 @@ impl<'a> TranslationContext<'a> {
             scatter_validation: None,
             patched_alias_outputs: HashSet::new(),
             borrowed_runtime_inputs: false,
+            #[cfg(feature = "compact-tail-test-probe")]
+            stage_compact_runtime_inputs: false,
             host_alias_publication: Default::default(),
             in_general_trace: false,
             capture_deferral: None,
@@ -1538,6 +1545,35 @@ impl<'a> TranslationContext<'a> {
     pub(crate) fn quarantine_staged_arrays(&mut self) {
         // An unjoined command may still reference these provider-owned buffers.
         std::mem::forget(std::mem::take(&mut self.arena));
+        std::mem::forget(std::mem::take(&mut self.input_arena));
+    }
+
+    #[cfg(feature = "compact-tail-test-probe")]
+    pub(crate) fn stage_compact_runtime_inputs(&mut self) {
+        self.stage_compact_runtime_inputs = true;
+    }
+
+    fn requires_staged_backing(&self) -> bool {
+        #[cfg(feature = "compact-tail-test-probe")]
+        {
+            self.stage_compact_runtime_inputs
+        }
+        #[cfg(not(feature = "compact-tail-test-probe"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(feature = "compact-tail-test-probe")]
+    pub(crate) fn require_functional_compact_outputs(&self) -> Result<(), MlxError> {
+        if self.borrowed_runtime_inputs
+            || !self.input_writebacks.is_empty()
+            || !self.patched_alias_outputs.is_empty()
+            || !self.kv_deltas.is_empty()
+        {
+            return Err("MLX compact tail: this partition requested a borrowed input or a separate writeback; use ordinary full outputs".into());
+        }
+        Ok(())
     }
 
     fn keep_input(&mut self, a: Array) -> mlxsys::mlx_array {
@@ -1574,6 +1610,9 @@ impl<'a> TranslationContext<'a> {
     }
 
     fn runtime_input_array(&mut self, data: *const c_void, shape: &[i32], dtype: u32) -> Array {
+        if self.requires_staged_backing() {
+            return Array::from_data(data, shape, mlx_dtype_from_onnx(dtype));
+        }
         let count = shape.iter().try_fold(1usize, |count, &dim| {
             count.checked_mul(usize::try_from(dim).ok()?)
         });
@@ -1607,9 +1646,10 @@ impl<'a> TranslationContext<'a> {
             self.plan.shared_initializers.push(shared);
             return Ok(handle);
         }
+        let retain_backing = self.requires_staged_backing();
         self.resources
             .with_scope(crate::resources::Class::Weights, || {
-                Ok(initializer_array(input, data, shape, dtype))
+                Ok(initializer_array(input, data, shape, dtype, retain_backing))
             })
     }
 
@@ -1719,7 +1759,7 @@ impl<'a> TranslationContext<'a> {
         Ok(())
     }
 
-    fn boundary_array(
+    pub(crate) fn boundary_array(
         &mut self,
         o: &OutRef,
         a: mlxsys::mlx_array,
@@ -1847,6 +1887,10 @@ impl<'a> TranslationContext<'a> {
         rows: &[usize],
         output: Option<&OutRef>,
     ) -> Result<mlxsys::mlx_array, MlxError> {
+        #[cfg(feature = "compact-tail-test-probe")]
+        if self.stage_compact_runtime_inputs {
+            return Err("MLX compact tail: runtime input writeback is unsupported; use ordinary full outputs".into());
+        }
         if !self.host_alias_publication.outputs.is_empty() {
             return Err(
                 "MLX Host alias requires writes to use the validated interval publication".into(),
@@ -1914,6 +1958,10 @@ impl<'a> TranslationContext<'a> {
         rows: &[usize],
         output: Option<&OutRef>,
     ) -> Result<mlxsys::mlx_array, MlxError> {
+        #[cfg(feature = "compact-tail-test-probe")]
+        if self.stage_compact_runtime_inputs {
+            return Err("MLX compact tail: runtime input patching is unsupported; use ordinary full outputs".into());
+        }
         if !self.host_alias_publication.outputs.is_empty() {
             return Err(
                 "MLX Host alias requires writes to use the validated interval publication".into(),
@@ -2105,6 +2153,13 @@ impl<'a> TranslationContext<'a> {
                     .iter()
                     .map(|&d| dim_i32(d))
                     .collect::<Result<_, _>>()?;
+                #[cfg(feature = "compact-tail-test-probe")]
+                if self.stage_compact_runtime_inputs && !r.constant {
+                    let array = Array::from_data(data, &ishape, mlx_dtype_from_onnx(dtype));
+                    let raw = self.keep_input(array);
+                    self.env.insert(r.name.clone(), raw);
+                    return Ok(raw);
+                }
                 if self.host_alias_publication.inputs.contains(&r.ctx_index) {
                     let trace = crate::trace::tracer();
                     {
@@ -2269,12 +2324,13 @@ impl<'a> TranslationContext<'a> {
                     self.plan.cache.insert(cache_key, handle);
                     return Ok(raw);
                 }
-                self.build_cached(cache_key, crate::resources::Class::Weights, |_| {
+                self.build_cached(cache_key, crate::resources::Class::Weights, |ctx| {
                     Ok(initializer_array(
                         r,
                         init.data,
                         &ishape,
                         mlx_dtype_from_onnx(init.dtype),
+                        ctx.requires_staged_backing(),
                     ))
                 })
             }
@@ -2441,9 +2497,15 @@ impl<'a> TranslationContext<'a> {
         } else if count == 0 {
             self.zeros(&shape, mlxsys::mlx_dtype__MLX_UINT8)?
         } else if r.source == Src::Initializer || r.constant {
-            self.build_cached(cache_key, crate::resources::Class::Weights, |_| {
+            self.build_cached(cache_key, crate::resources::Class::Weights, |ctx| {
                 Ok(if r.source == Src::Initializer && !misaligned {
-                    initializer_array(r, host.data, &shape, mlxsys::mlx_dtype__MLX_UINT8)
+                    initializer_array(
+                        r,
+                        host.data,
+                        &shape,
+                        mlxsys::mlx_dtype__MLX_UINT8,
+                        ctx.requires_staged_backing(),
+                    )
                 } else {
                     Array::from_data(host.data, &shape, mlxsys::mlx_dtype__MLX_UINT8)
                 })
