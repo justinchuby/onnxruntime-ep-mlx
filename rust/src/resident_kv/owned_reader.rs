@@ -148,6 +148,23 @@ unsafe extern "C" fn nxrt_mlx_probe_read_owned_prefix_v1(
                     "bind exact FP32 query/output and full-capacity Uint8 visibility".into(),
                 );
             }
+            // Bound both unscaled partial sums and the scaled score. Leave room for FP32
+            // rounding using the worst finite FP16 key and all lanes the same sign.
+            let scale = f32::from_bits(profile.scale_bits);
+            let max_query = (f64::from(f32::MAX) / 2.0)
+                / (profile.width as f64 * 65_504.0 * f64::from(scale.max(1.0)));
+            let query = std::slice::from_raw_parts(request.query, nbytes);
+            for (index, bytes) in query.chunks_exact(size_of::<f32>()).enumerate() {
+                let x = f32::from_ne_bytes(bytes.try_into().expect("one FP32 query lane"));
+                if !x.is_finite() || f64::from(x.abs()) > max_query {
+                    return Err(format!(
+                        "query head={} lane={} bits=0x{:08x} exceeds the finite FP32 dot/scale profile (|Q| <= {max_query:e}); use the eager reader",
+                        index / profile.width,
+                        index % profile.width,
+                        x.to_bits()
+                    ));
+                }
+            }
             let mask = std::slice::from_raw_parts(request.mask, profile.capacity);
             if mask.iter().any(|&byte| byte > 1) {
                 return Err("bind canonical 0/1 visibility bytes".into());
@@ -200,7 +217,7 @@ unsafe extern "C" fn nxrt_mlx_probe_read_owned_prefix_v1(
                 inputs[0].as_raw(),
                 inputs[1].as_raw(),
                 inputs[2].as_raw(),
-                f32::from_bits(profile.scale_bits),
+                scale,
                 stream.as_raw(),
                 error.as_mut_ptr(),
                 error.len(),

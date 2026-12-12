@@ -22,6 +22,15 @@ unsafe extern "C" {
         value: mlx::mlx_array,
         lose_commit: bool,
     ) -> i32;
+    #[cfg(feature = "completion-test-probe")]
+    fn nxrt_mlx_fp16_prefix_append_finite(
+        pair: *mut c_void,
+        start: i32,
+        rows: i32,
+        key: mlx::mlx_array,
+        value: mlx::mlx_array,
+        lose_commit: bool,
+    ) -> i32;
     fn nxrt_mlx_fp16_prefix_acquire(pair: *mut c_void, rows: i32, out: *mut *mut c_void) -> i32;
     fn nxrt_mlx_onnx_read_release(lease: *mut c_void);
 }
@@ -231,7 +240,11 @@ unsafe extern "C" fn append(
         return 2;
     }
     #[cfg(feature = "completion-test-probe")]
-    if pair.owned_reader.as_ref().is_some_and(|reader| reader.pending) {
+    if pair
+        .owned_reader
+        .as_ref()
+        .is_some_and(|reader| reader.pending)
+    {
         return 0;
     }
     let preflight = catch_unwind(|| unsafe {
@@ -262,7 +275,14 @@ unsafe extern "C" fn append(
         let lose_commit = LOSE_NEXT.replace(false);
         #[cfg(not(feature = "completion-test-probe"))]
         let lose_commit = false;
-        Ok::<_, String>(nxrt_mlx_fp16_prefix_append(
+        let append_prefix = nxrt_mlx_fp16_prefix_append;
+        #[cfg(feature = "completion-test-probe")]
+        let append_prefix = if pair.owned_reader.is_some() {
+            nxrt_mlx_fp16_prefix_append_finite
+        } else {
+            append_prefix
+        };
+        Ok::<_, String>(append_prefix(
             pair.raw,
             start,
             pair.append_rows,

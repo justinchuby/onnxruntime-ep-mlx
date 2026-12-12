@@ -126,6 +126,10 @@ struct WriteRequest {
   const std::shared_ptr<ResidentAllocation>& target;
   const mx::array& source;
   std::span<const WriteInterval> intervals;
+#ifdef NXRT_MLX_RESIDENT_WRITE_TEST
+  const char* finite_port = nullptr;
+  int32_t first_row = 0;
+#endif
 };
 
 static Submission submit_writes(std::span<const WriteRequest> requests) noexcept {
@@ -133,7 +137,8 @@ static Submission submit_writes(std::span<const WriteRequest> requests) noexcept
     return Submission{SubmitStatus::not_submitted, nullptr, error};
   };
   if (requests.empty()) return reject("bind at least one resident write");
-  for (const auto& [target, source, intervals] : requests) {
+  for (const auto& request : requests) {
+    const auto& target = request.target;
     if (!target || target->thread != std::this_thread::get_id()) {
       return reject("use a dedicated MLX resident allocation on its owning thread");
     }
@@ -151,7 +156,10 @@ static Submission submit_writes(std::span<const WriteRequest> requests) noexcept
       try {
         std::vector<WriteReceipt::Write> writes;
         writes.reserve(requests.size());
-        for (const auto& [target, source, intervals] : requests) {
+        for (const auto& request : requests) {
+          const auto& target = request.target;
+          const auto& source = request.source;
+          const auto intervals = request.intervals;
           if (target->queue.device != first->queue.device ||
               std::any_of(writes.begin(), writes.end(),
                           [&](const auto& w) { return w.target == target; })) {
@@ -189,6 +197,31 @@ static Submission submit_writes(std::span<const WriteRequest> requests) noexcept
               source_start > input.length || bytes > input.length - source_start) {
             return reject("source must be independent Metal storage on the resident owner's device");
           }
+#ifdef NXRT_MLX_RESIDENT_WRITE_TEST
+          if (request.finite_port) {
+            const void* contents = input.storageMode == MTLStorageModeShared ? input.contents : nullptr;
+            if (!contents) {
+              std::fprintf(stderr, "MLX direct FP16 prefix cannot certify %s producer rows at %d: "
+                  "completed output is not CPU-visible shared Metal storage; use the eager reader\n",
+                  request.finite_port, request.first_row);
+              return reject("sealed direct prefix requires inspectable completed FP16 updates");
+            }
+            // Only the exact packed producer interval is visited, never either history buffer.
+            const auto* packed = static_cast<const unsigned char*>(contents) + source_start;
+            const size_t width = source.shape(3), rows = source.shape(2);
+            for (size_t i = 0; i < bytes / sizeof(uint16_t); ++i) {
+              uint16_t bits;
+              std::memcpy(&bits, packed + i * sizeof(bits), sizeof(bits));
+              if ((bits & 0x7c00) == 0x7c00) {
+                std::fprintf(stderr, "MLX direct FP16 prefix declined completed %s producer: "
+                    "head=%zu row=%zu lane=%zu bits=0x%04x; use the eager reader for nonfinite history\n",
+                    request.finite_port, i / width / rows, request.first_row + i / width % rows,
+                    i % width, static_cast<unsigned>(bits));
+                return reject("sealed direct prefix requires finite post-producer FP16 updates");
+              }
+            }
+          }
+#endif
           writes.push_back({target, source,
               WriteScope{target->generation_id, target->next_submission, intervals.front().start,
                          intervals.size() == 1 ? target_end : intervals.front().start},
@@ -458,8 +491,8 @@ extern "C" void nxrt_mlx_fp16_prefix_destroy(void* pair) noexcept {
   delete static_cast<PrefixPair*>(pair);
 }
 
-extern "C" int nxrt_mlx_fp16_prefix_append(void* raw, int32_t start, int32_t rows,
-    mlx_array key, mlx_array value, bool lose_commit) noexcept {
+static int append_fp16_prefix(void* raw, int32_t start, int32_t rows,
+    mlx_array key, mlx_array value, bool lose_commit, bool require_finite) noexcept {
   auto& pair = *static_cast<PrefixPair*>(raw);
   try {
     if (!pair.available() || start != pair.committed || rows <= 0 || rows > pair.capacity - start) {
@@ -471,13 +504,19 @@ extern "C" int nxrt_mlx_fp16_prefix_append(void* raw, int32_t start, int32_t row
     if (k.shape() != expected || v.shape() != expected ||
         k.dtype() != mx::float16 || v.dtype() != mx::float16) return 0;
     const auto intervals = pair.intervals(start, rows);
-    const std::array requests{
+    std::array requests{
         WriteRequest{pair.owners[0], k, intervals},
         WriteRequest{pair.owners[1], v, intervals}};
 #ifdef NXRT_MLX_RESIDENT_WRITE_TEST
+    if (require_finite) {
+      requests[0].finite_port = "K";
+      requests[1].finite_port = "V";
+      for (auto& request : requests) request.first_row = start;
+    }
     lose_commit_result = lose_commit;
 #else
     (void)lose_commit;
+    (void)require_finite;
 #endif
     const auto result = submit_writes(requests);
 #ifdef NXRT_MLX_RESIDENT_WRITE_TEST
@@ -489,6 +528,11 @@ extern "C" int nxrt_mlx_fp16_prefix_append(void* raw, int32_t start, int32_t row
     pair.committed = start + rows;
     return 1;
   } catch (...) { return pair.available() ? 0 : 2; }
+}
+
+extern "C" int nxrt_mlx_fp16_prefix_append(void* raw, int32_t start, int32_t rows,
+    mlx_array key, mlx_array value, bool lose_commit) noexcept {
+  return append_fp16_prefix(raw, start, rows, key, value, lose_commit, false);
 }
 
 extern "C" int nxrt_mlx_fp16_prefix_acquire(void* raw, int32_t rows, void** out) noexcept {
@@ -518,6 +562,11 @@ extern "C" int32_t nxrt_mlx_fp16_prefix_acquire_current(void* raw, void** out) n
 extern "C" bool nxrt_mlx_fp16_prefix_can_seal(void* raw) noexcept {
   const auto& pair = *static_cast<PrefixPair*>(raw);
   return pair.available() && pair.committed == 0;
+}
+
+extern "C" int nxrt_mlx_fp16_prefix_append_finite(void* raw, int32_t start, int32_t rows,
+    mlx_array key, mlx_array value, bool lose_commit) noexcept {
+  return append_fp16_prefix(raw, start, rows, key, value, lose_commit, true);
 }
 
 extern "C" int nxrt_mlx_fp16_prefix_attention(

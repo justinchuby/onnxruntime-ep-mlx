@@ -166,9 +166,13 @@ Canonical Uint8 visibility has Bool semantics, including all-masked zero.
 The callback returns private bytes only after joining its GPU stream and borrows an
 otherwise empty Native context for the funded Step arena. A lost receipt
 quarantines the views and allocator loans rather than publishing output.
-The differential covers finite inputs on the sealed eager profile, not IEEE
-exceptional inputs, long-context throughput, v2, ordinary plugin admission,
-or decoder scheduling.
+On the sealed direct profile, only completed new FP16 K/V rows are checked for
+nonfinite values before either write; this catches FP32 Cast overflow and
+proves finite history from an empty pair without scanning prior rows. Each
+FP32 query is checked against a worst-case dot/scale overflow bound. The eager
+control and the unguarded direct primitive differed for visible minus-infinite
+scores, including when V was nonfinite. This gate does not change v2, ordinary
+plugin admission, or decoder scheduling.
 
 Eligible BF16 INT4/INT8 prefill matmuls (block size 32/64/128, at least 32 rows)
 use stock MLX's FP16 compute path by default. Set
