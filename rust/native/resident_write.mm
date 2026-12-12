@@ -94,13 +94,12 @@ class WriteReceipt {
   bool completed_ = false;
 };
 
-std::shared_ptr<ResidentAllocation> allocate_resident(size_t bytes) {
+static std::shared_ptr<ResidentAllocation> allocate_on_device(size_t bytes, id<MTLDevice> device) {
   if (!bytes || bytes % blit_alignment != 0) {
     throw std::invalid_argument("MLX resident capacity must be a nonzero multiple of four bytes");
   }
   auto target = std::make_shared<ResidentAllocation>();
   @autoreleasepool {
-    auto device = MTLCreateSystemDefaultDevice();
     target->queue = [device newCommandQueue];
     if (!target->queue || bytes > device.maxBufferLength) {
       throw std::runtime_error("MLX resident write requires a Metal queue and a supported capacity");
@@ -111,6 +110,12 @@ std::shared_ptr<ResidentAllocation> allocate_resident(size_t bytes) {
     }
   }
   return target;
+}
+
+std::shared_ptr<ResidentAllocation> allocate_resident(size_t bytes) {
+  @autoreleasepool {
+    return allocate_on_device(bytes, MTLCreateSystemDefaultDevice());
+  }
 }
 
 struct WriteRequest {
@@ -420,13 +425,28 @@ struct PrefixPair {
   }
 };
 
+#ifdef NXRT_MLX_RESIDENT_KV
+extern "C" bool nxrt_mlx_fp16_prefix_host_funded() noexcept {
+  @autoreleasepool {
+    const auto device = MTLCreateSystemDefaultDevice();
+    return device && device.hasUnifiedMemory;
+  }
+}
+#endif
+
 extern "C" void* nxrt_mlx_fp16_prefix_create(int32_t heads, int32_t capacity, int32_t width) noexcept {
   try {
     if (heads <= 0 || capacity <= 0 || width <= 0 || width % 2 != 0) return nullptr;
     const size_t stride = 2 * static_cast<size_t>(width);
     if (static_cast<size_t>(heads) > SIZE_MAX / stride / capacity) return nullptr;
     const auto bytes = stride * heads * capacity;
-    return new PrefixPair{{allocate_resident(bytes), allocate_resident(bytes)}, heads, capacity, width};
+    const auto device = MTLCreateSystemDefaultDevice();
+    if (!device) return nullptr;
+#ifdef NXRT_MLX_RESIDENT_KV
+    if (!device.hasUnifiedMemory) return nullptr;
+#endif
+    return new PrefixPair{{allocate_on_device(bytes, device), allocate_on_device(bytes, device)},
+                          heads, capacity, width};
   } catch (...) { return nullptr; }
 }
 

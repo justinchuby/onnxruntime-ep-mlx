@@ -8,6 +8,7 @@ use crate::{
 use std::{ffi::c_void, panic::catch_unwind, ptr, thread};
 
 unsafe extern "C" {
+    fn nxrt_mlx_fp16_prefix_host_funded() -> bool;
     fn nxrt_mlx_fp16_prefix_create(heads: i32, capacity: i32, width: i32) -> *mut c_void;
     fn nxrt_mlx_fp16_prefix_destroy(pair: *mut c_void);
     fn nxrt_mlx_fp16_prefix_append(
@@ -24,7 +25,7 @@ unsafe extern "C" {
 
 type Reader = ort::NxrtResidentKvReaderV1;
 type Binding = ort::NxrtResidentKvBindingV1;
-type Api = ort::NxrtResidentKvApiV1;
+type Api = ort::NxrtResidentKvApiV2;
 
 struct Pair {
     raw: *mut c_void,
@@ -95,6 +96,28 @@ unsafe extern "C" fn open(binding: *const Binding, out: *mut *mut c_void) -> i32
     })
 }
 
+unsafe extern "C" fn funding_source(
+    binding: *const Binding,
+    tier: *mut u32,
+    index: *mut u32,
+) -> i32 {
+    if binding.is_null()
+        || tier.is_null()
+        || index.is_null()
+        || unsafe { ptr::read_unaligned(binding.cast::<u32>()) } < size_of::<Binding>() as u32
+    {
+        return -1;
+    }
+    if !unsafe { nxrt_mlx_fp16_prefix_host_funded() } {
+        return 0;
+    }
+    unsafe {
+        *tier = ort::NxrtFundingTier_NXRT_FUNDING_HOST;
+        *index = 0;
+    }
+    1
+}
+
 unsafe fn open_pair(binding: *const Binding, out: *mut *mut c_void) -> i32 {
     let Some(out) = (unsafe { out.as_mut() }) else {
         return -1;
@@ -106,6 +129,9 @@ unsafe fn open_pair(binding: *const Binding, out: *mut *mut c_void) -> i32 {
         return -1;
     }
     let binding = unsafe { &*binding };
+    if !unsafe { nxrt_mlx_fp16_prefix_host_funded() } {
+        return 0;
+    }
     if binding.memory.is_null()
         || binding.readers.is_null()
         || binding.reader_count == 0
@@ -316,8 +342,9 @@ unsafe extern "C" fn bind(
 extern "C" fn nxrt_get_resident_kv_api(version: u32) -> *const Api {
     static TABLE: Api = Api {
         struct_size: size_of::<Api>() as u32,
-        version: 1,
+        version: 2,
         describe_reader: Some(describe_reader),
+        funding_source: Some(funding_source),
         open: Some(open),
         close: Some(close),
         append: Some(append),

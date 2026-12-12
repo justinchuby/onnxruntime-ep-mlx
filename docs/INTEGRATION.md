@@ -70,12 +70,17 @@ lease while the command is pending. If completion is unproven, both owners
 and both sources remain pinned and the owners cannot be reused.
 
 Build with `--features resident-kv` and set `NXRT_RESOURCE_INCLUDE_DIR` to
-the Native SDK headers to export `nxrt_get_resident_kv_api(1)`. The optional
+the Native SDK headers to export `nxrt_get_resident_kv_api(2)`. The optional
 profile binds exact compiled producer and reader ports to dedicated FP16
 BNSH storage, separate from ordinary MLX device arrays. The pair only
 advances the cursor after a successful wait on the Metal command that
 writes both interval sets. Leases expose only the full committed prefix,
 at the physical per-head stride, and make its backing non-donatable.
+
+For this profile MLX declares Host authority only for the default
+unified-memory Metal device used to allocate both shared buffers. Native
+must reserve their full dense FP16 lengths before opening them. A discrete
+or absent device declines; ordinary MLX dispatch is not affected.
 
 The registered reader proof accepts an exact four-node ONNX Attention v25
 graph: out-of-place K, V, and visibility Casts feed a single Y output with
