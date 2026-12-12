@@ -732,8 +732,12 @@ impl Plan {
     /// caches do not change semantics; unaudited value-sensitive cross-Run modes do.
     #[cfg(any(nxrt_resources, test))]
     pub(crate) fn semantic_state(&self) -> (crate::registry::SemanticState, String) {
-        use crate::registry::SemanticState;
-        if self.native_attention_decode
+        self.audit_semantic_state(false)
+    }
+
+    #[cfg(any(nxrt_resources, test))]
+    fn has_cross_run_attention_state(&self) -> bool {
+        self.native_attention_decode
             || self.narrow_shared_kv
             || !self.narrow_kv_inputs.is_empty()
             || (self.stable_cross_cache_enabled && !self.stable_cross_ctx_indices.is_empty())
@@ -747,21 +751,31 @@ impl Plan {
                         || !compiled.kv_present_names.is_empty()
                         || !compiled.synth_ropes.is_empty()
                 })
-        {
+    }
+
+    #[cfg(any(nxrt_resources, test))]
+    pub(crate) fn audit_semantic_state(
+        &self,
+        _prefix_reader: bool,
+    ) -> (crate::registry::SemanticState, String) {
+        use crate::registry::SemanticState;
+        if self.has_cross_run_attention_state() {
             return (SemanticState::Unknown, "MLX plan uses unaudited cross-Run attention/KV value caches; select a replay contract that owns their semantic state".into());
         }
-        fn walk_nodes(nodes: &[NodeDesc]) -> Option<String> {
+        fn walk_nodes(nodes: &[NodeDesc], _prefix_reader: bool) -> Option<String> {
             for node in nodes {
                 // Walk children even when the parent is conservatively Unknown,
                 // so a nested RNG never disappears behind a pure outer graph.
                 for body in &node.subgraphs {
-                    if let Some(cause) = walk_nodes(&body.nodes) {
+                    if let Some(cause) = walk_nodes(&body.nodes, false) {
                         return Some(cause);
                     }
                 }
                 if crate::registry::semantic_state(node) != SemanticState::Stateless {
-                    #[cfg(feature = "completion-test-probe")]
-                    if crate::ops::attention::audited_prefix_attention(node, nodes) {
+                    #[cfg(any(feature = "completion-test-probe", feature = "resident-kv"))]
+                    if _prefix_reader
+                        && crate::ops::attention::audited_prefix_attention(node, nodes)
+                    {
                         continue;
                     }
                     return Some(format!(
@@ -772,7 +786,7 @@ impl Plan {
             }
             None
         }
-        match walk_nodes(&self.nodes) {
+        match walk_nodes(&self.nodes, _prefix_reader) {
             Some(cause) => (SemanticState::Unknown, cause),
             None => (SemanticState::Stateless, String::new()),
         }

@@ -148,6 +148,14 @@ impl SubgraphComputeInfo {
 pub(crate) unsafe fn semantic_state(
     info: *const ort::OrtNodeComputeInfo,
 ) -> Result<(crate::registry::SemanticState, String), String> {
+    unsafe { with_live_plan(info, Plan::semantic_state) }
+}
+
+#[cfg(any(nxrt_resources, test))]
+pub(crate) unsafe fn with_live_plan<R>(
+    info: *const ort::OrtNodeComputeInfo,
+    inspect: impl FnOnce(&Plan) -> R,
+) -> Result<R, String> {
     let base = unsafe { info.as_ref() }.ok_or_else(|| "MLX semantic query: compute info is null; pass the live result of this plugin's Compile callback".to_string())?;
     type Compute = unsafe extern "C" fn(
         *mut ort::OrtNodeComputeInfo,
@@ -164,7 +172,7 @@ pub(crate) unsafe fn semantic_state(
     // other providers before interpreting our repr(C) owner following its base.
     let owner = unsafe { &*info.cast::<SubgraphComputeInfo>() };
     let plan = owner.plan.try_lock().map_err(|_| "MLX semantic query: compiled plan is busy or poisoned; query only after Compile and before execution".to_string())?;
-    Ok(plan.semantic_state())
+    Ok(inspect(&plan))
 }
 
 /// Cold Host write-range declaration for the live compiled partition.

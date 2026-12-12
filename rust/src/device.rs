@@ -151,6 +151,38 @@ fn is_device_tensor(api: &ort::OrtApi, value: *const ort::OrtValue) -> Result<bo
             == ort::OrtDeviceMemoryType_OrtDeviceMemoryType_DEFAULT)
 }
 
+#[cfg(all(feature = "resident-kv", nxrt_resources))]
+pub(crate) fn check_resident_memory(
+    api: &ort::OrtApi,
+    value: *const ort::OrtValue,
+    registered: *const ort::OrtMemoryInfo,
+) -> Result<(), MlxError> {
+    let mut actual = ptr::null();
+    let mut equal = -1;
+    let get = api
+        .GetTensorMemoryInfo
+        .ok_or("missing tensor memory identity callback")?;
+    let compare = api
+        .CompareMemoryInfo
+        .ok_or("missing memory identity comparison callback")?;
+    check(
+        api,
+        unsafe { get(value, &mut actual) },
+        "GetTensorMemoryInfo",
+    )?;
+    check(
+        api,
+        unsafe { compare(actual, registered, &mut equal) },
+        "CompareMemoryInfo",
+    )?;
+    if equal != 0 {
+        return Err(
+            "compiled update output does not match the registered resident memory identity".into(),
+        );
+    }
+    Ok(())
+}
+
 fn metadata(
     api: &ort::OrtApi,
     value: *const ort::OrtValue,
@@ -324,17 +356,23 @@ pub(crate) fn array(
     api: &ort::OrtApi,
     value: *const ort::OrtValue,
 ) -> Result<Option<Array>, MlxError> {
-    #[cfg(all(feature = "completion-test-probe", nxrt_resources))]
-    if crate::completion_probe::has_read_binding() && is_device_tensor(api, value)? {
+    #[cfg(all(
+        any(feature = "completion-test-probe", feature = "resident-kv"),
+        nxrt_resources
+    ))]
+    if crate::resident_value::has_read_binding() && is_device_tensor(api, value)? {
         let (token, shape, dtype, _) = metadata(api, value)?;
-        if let Some(array) = crate::completion_probe::import_read(token, &shape, dtype, false)? {
+        if let Some(array) = crate::resident_value::import_read(token, &shape, dtype, false)? {
             return Ok(Some(array));
         }
     }
     Ok(loaded_array(api, value)?.map(|loaded| loaded.array))
 }
 
-#[cfg(all(feature = "completion-test-probe", nxrt_resources))]
+#[cfg(all(
+    any(feature = "completion-test-probe", feature = "resident-kv"),
+    nxrt_resources
+))]
 pub(crate) fn completed_fixture_output(
     api: &ort::OrtApi,
     value: *const ort::OrtValue,
@@ -368,10 +406,13 @@ pub(crate) fn host_data(
     api: &ort::OrtApi,
     value: *const ort::OrtValue,
 ) -> Result<Option<*const c_void>, MlxError> {
-    #[cfg(all(feature = "completion-test-probe", nxrt_resources))]
-    if crate::completion_probe::has_read_binding() && is_device_tensor(api, value)? {
+    #[cfg(all(
+        any(feature = "completion-test-probe", feature = "resident-kv"),
+        nxrt_resources
+    ))]
+    if crate::resident_value::has_read_binding() && is_device_tensor(api, value)? {
         let (token, shape, dtype, _) = metadata(api, value)?;
-        crate::completion_probe::import_read(token, &shape, dtype, true)?;
+        crate::resident_value::import_read(token, &shape, dtype, true)?;
     }
     let Some(loaded) = loaded_array(api, value)? else {
         return Ok(None);

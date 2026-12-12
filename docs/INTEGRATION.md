@@ -69,20 +69,20 @@ allocation generations and exact write sets. Neither owner can mint a read
 lease while the command is pending. If completion is unproven, both owners
 and both sources remain pinned and the owners cannot be reused.
 
-The feature-only FP16 prefix table fixes BNSH geometry at pair creation and
-accepts only the next contiguous append. It advances a shared cursor after a
-successful wait on the paired Metal command. It derives read ranges from that
-cursor and refuses any shape other than the full logical prefix. FP16 views
-retain the physical per-head stride and pin both backing lifetimes through
-their leases; ordinary device arrays are unchanged.
+Build with `--features resident-kv` and set `NXRT_RESOURCE_INCLUDE_DIR` to
+the Native SDK headers to export `nxrt_get_resident_kv_api(1)`. The optional
+profile binds exact compiled producer and reader ports to dedicated FP16
+BNSH storage, separate from ordinary MLX device arrays. The pair only
+advances the cursor after a successful wait on the Metal command that
+writes both interval sets. Leases expose only the full committed prefix,
+at the physical per-head stride, and make its backing non-donatable.
 
-The same test feature admits the exact four-node read-only ONNX Attention
-v25 fixture to Native's semantic inventory: out-of-place K, V, and visibility
-Casts feed a single Y output, with no past/present or diagnostics. The
-ordinary Attention registration and plan-level cross-run cache guards remain
-unchanged. The FP32 Casts read the strided FP16 leases without donating
-their backing; this fixture does not remove full-prefix Cast work or certify
-the broader Attention family.
+The registered reader proof accepts an exact four-node ONNX Attention v25
+graph: out-of-place K, V, and visibility Casts feed a single Y output with
+no past/present or diagnostics. Ordinary Attention registration and
+cross-run cache guards are unchanged. This profile still materializes
+the full-prefix FP32 Casts. `completion-test-probe` is independent;
+enable it alongside `resident-kv` only to exercise lost-receipt injection.
 
 ## Large-decoder partition metadata
 

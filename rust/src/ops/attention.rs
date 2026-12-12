@@ -1927,7 +1927,10 @@ fn attention_qk_output_op(
 // ---- Attention (ai.onnx) -----------------------------------------------------------------------
 
 /// Only the read-only prefix fixture is audited here, not the registered Attention family.
-#[cfg(all(feature = "completion-test-probe", any(nxrt_resources, test)))]
+#[cfg(all(
+    any(feature = "completion-test-probe", feature = "resident-kv"),
+    any(nxrt_resources, test)
+))]
 pub(crate) fn audited_prefix_attention(node: &NodeDesc, scope: &[NodeDesc]) -> bool {
     use ort::{
         ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL as BOOL,

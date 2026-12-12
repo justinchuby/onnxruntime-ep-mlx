@@ -117,6 +117,17 @@ fn main() {
         if env::var_os("CARGO_FEATURE_COMPLETION_TEST_PROBE").is_some() {
             native.define("NXRT_MLX_RESIDENT_WRITE_TEST", None);
         }
+        if env::var_os("CARGO_FEATURE_RESIDENT_KV").is_some() {
+            let header = include.join("nxrt_resident_kv.h");
+            assert!(
+                header.is_file(),
+                "resident-kv requires the nxrt_resident_kv.h SDK"
+            );
+            println!("cargo:rerun-if-changed={}", header.display());
+            ort_bindings =
+                ort_bindings.header(header.to_str().expect("UTF-8 resident KV SDK path"));
+            native.define("NXRT_MLX_RESIDENT_KV", None);
+        }
         native.compile("nxrt_mlx_native_arena");
         println!("cargo:rustc-link-lib=framework=Foundation");
         println!("cargo:rustc-link-lib=framework=Metal");
@@ -141,6 +152,12 @@ fn main() {
         .write_to_file(out.join("mlx.rs"))
         .unwrap();
 
+    if env::var_os("CARGO_FEATURE_RESIDENT_KV").is_some() {
+        assert!(
+            env::var_os("NXRT_RESOURCE_INCLUDE_DIR").is_some(),
+            "resident-kv requires the Native resource SDK"
+        );
+    }
     if env::var_os("CARGO_FEATURE_COMPLETION_TEST_PROBE").is_some() {
         assert!(
             env::var_os("NXRT_RESOURCE_INCLUDE_DIR").is_some(),

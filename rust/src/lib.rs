@@ -38,6 +38,13 @@ mod partition;
 mod plan_builder;
 mod regional;
 mod registry;
+#[cfg(all(feature = "resident-kv", nxrt_resources))]
+mod resident_kv;
+#[cfg(all(
+    any(feature = "resident-kv", feature = "completion-test-probe"),
+    nxrt_resources
+))]
+mod resident_value;
 mod resources;
 mod runtime;
 #[cfg(any(nxrt_resources, test))]

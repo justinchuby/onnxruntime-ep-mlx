@@ -12,9 +12,12 @@
 #include <utility>
 #include <vector>
 
+#if defined(NXRT_MLX_RESIDENT_WRITE_TEST) || defined(NXRT_MLX_RESIDENT_KV)
+#include <mlx/c/array.h>
+#endif
+
 #ifdef NXRT_MLX_RESIDENT_WRITE_TEST
 #include <mlx/mlx.h>
-#include <mlx/c/array.h>
 #include <cstdio>
 #include <cstring>
 #include <optional>
@@ -54,11 +57,11 @@ class ResidentAllocation {
   const uint64_t generation_id = generation();
   uint64_t next_submission = 1;
   bool unavailable = false;
+  std::atomic<size_t> readers{0};
 #ifdef NXRT_MLX_RESIDENT_WRITE_TEST
   id<MTLSharedEvent> gate;
   std::optional<WriteScope> committed;
   WriteSet committed_set;
-  std::atomic<size_t> readers{0};
 #endif
 };
 
@@ -128,11 +131,9 @@ static Submission submit_writes(std::span<const WriteRequest> requests) noexcept
     if (target->unavailable || target->next_submission == max_id) {
       return reject("resident owner has an unproven write or exhausted submission IDs; use a fresh owner");
     }
-#ifdef NXRT_MLX_RESIDENT_WRITE_TEST
     if (target->readers.load() != 0) {
       return reject("resident owner has a live read lease; finish reading before writing");
     }
-#endif
   }
   const auto& first = requests.front().target;
   @autoreleasepool {
@@ -271,7 +272,7 @@ WaitStatus wait_resident_write(WriteReceipt& receipt) noexcept {
   }
 }
 
-#ifdef NXRT_MLX_RESIDENT_WRITE_TEST
+#if defined(NXRT_MLX_RESIDENT_WRITE_TEST) || defined(NXRT_MLX_RESIDENT_KV)
 using OwnerHandle = std::shared_ptr<ResidentAllocation>;
 using ReceiptHandle = std::shared_ptr<WriteReceipt>;
 
@@ -304,6 +305,7 @@ class ReadLease final : public mx::allocator::Allocator {
 
 using ReadHandle = std::shared_ptr<ReadLease>;
 
+#ifdef NXRT_MLX_RESIDENT_WRITE_TEST
 extern "C" int nxrt_mlx_onnx_write_gate(void* raw, bool open) noexcept {
   const auto& owner = **static_cast<OwnerHandle*>(raw);
   if (owner.thread != std::this_thread::get_id()) return 1;
@@ -341,6 +343,7 @@ extern "C" void* nxrt_mlx_onnx_read_acquire_set(void* raw, uint64_t allocation,
   try { return new ReadHandle(std::make_shared<ReadLease>(owner, owner->committed_set)); }
   catch (...) { return nullptr; }
 }
+#endif
 
 extern "C" void nxrt_mlx_onnx_read_release(void* raw) noexcept {
   delete static_cast<ReadHandle*>(raw);
@@ -447,9 +450,15 @@ extern "C" int nxrt_mlx_fp16_prefix_append(void* raw, int32_t start, int32_t row
     const std::array requests{
         WriteRequest{pair.owners[0], k, intervals},
         WriteRequest{pair.owners[1], v, intervals}};
+#ifdef NXRT_MLX_RESIDENT_WRITE_TEST
     lose_commit_result = lose_commit;
+#else
+    (void)lose_commit;
+#endif
     const auto result = submit_writes(requests);
+#ifdef NXRT_MLX_RESIDENT_WRITE_TEST
     lose_commit_result = false;
+#endif
     if (result.status == SubmitStatus::not_submitted) return 0;
     if (result.status != SubmitStatus::submitted ||
         wait_resident_write(*result.receipt) != WaitStatus::completed) return 2;
@@ -473,7 +482,9 @@ extern "C" int nxrt_mlx_fp16_prefix_acquire(void* raw, int32_t rows, void** out)
     return 0;
   } catch (...) { return 1; }
 }
+#endif
 
+#ifdef NXRT_MLX_RESIDENT_WRITE_TEST
 extern "C" void* nxrt_mlx_onnx_write_create(size_t bytes, uint64_t* generation_id) noexcept {
   try {
     auto owner = allocate_resident(bytes);
