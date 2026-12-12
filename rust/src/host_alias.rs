@@ -64,8 +64,13 @@ impl Interval {
         &self,
         output: &OutRef,
         array: &crate::mlx::Array,
+        row_only: bool,
     ) -> Result<(), MlxError> {
-        if array.shape() != self.shape
+        let mut source_shape = self.shape.clone();
+        if row_only {
+            source_shape[2] = 1;
+        }
+        if array.shape() != source_shape
             || array.dtype() != crate::engine::mlx_dtype_from_onnx(output.otype)
         {
             return Err(format!(
@@ -81,8 +86,9 @@ impl Interval {
         let run = (*width as usize)
             .checked_mul(array.itemsize())
             .ok_or("MLX Host alias row byte extent overflow")?;
+        let source_capacity = if row_only { 1 } else { capacity };
         let size = head_count
-            .checked_mul(capacity)
+            .checked_mul(source_capacity)
             .and_then(|x| x.checked_mul(run))
             .ok_or("MLX Host alias cache byte extent overflow")?;
         let source = array.data_bytes();
@@ -97,7 +103,7 @@ impl Interval {
             // synchronously and no asynchronous writer owns the Host output.
             unsafe {
                 ptr::copy(
-                    source.add(offset),
+                    source.add(if row_only { head * run } else { offset }),
                     (self.destination as *mut u8).add(offset),
                     run,
                 )

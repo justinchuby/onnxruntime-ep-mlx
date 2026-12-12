@@ -109,6 +109,7 @@ struct SubgraphComputeInfo {
     // boundary explicit at the Plan owner and protects teardown assumptions.
     plan: Mutex<Plan>,
     host_aliases: Vec<crate::host_alias::Binding>,
+    host_attention: crate::host_attention::Regions,
 }
 
 impl SubgraphComputeInfo {
@@ -136,6 +137,11 @@ impl SubgraphComputeInfo {
                     .collect()
             } else {
                 Vec::new()
+            },
+            host_attention: if std::env::var_os("ONNXRUNTIME_EP_MLX_HOST_KV_ATTENTION").is_some() {
+                crate::host_attention::Regions::recognize(&plan.nodes)
+            } else {
+                crate::host_attention::Regions::default()
             },
             plan: Mutex::new(plan),
         }))
@@ -551,6 +557,9 @@ unsafe fn compute_body(
 
         let mut context = TranslationContext::new(&mut plan, info.ort_api, kctx, stream, resources);
         context.host_alias_publication = publication;
+        if !info.host_attention.is_empty() && !context.host_alias_publication.outputs.is_empty() {
+            context.host_attention = Some(&info.host_attention);
+        }
         match context.execute() {
             Ok(()) => {
                 tr.record_compute_path(

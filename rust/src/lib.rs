@@ -27,6 +27,7 @@ mod engine;
 mod ep;
 mod factory;
 mod host_alias;
+mod host_attention;
 mod host_bytes;
 mod input_wrap;
 mod logging;

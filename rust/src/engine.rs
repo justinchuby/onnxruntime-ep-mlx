@@ -1231,6 +1231,9 @@ pub struct TranslationContext<'a> {
     patched_alias_outputs: HashSet<String>,
     borrowed_runtime_inputs: bool,
     pub(crate) host_alias_publication: crate::host_alias::Publication,
+    pub(crate) host_attention: Option<&'a crate::host_attention::Regions>,
+    host_attention_rows: HashSet<String>,
+    pub(crate) registered_host_aliases: HashSet<usize>,
     /// True while translating inside the GENERAL compiled-subgraph closure trace. In this mode the
     /// dynamic inputs are shapeless tracer placeholders with no host data, so any mid-graph host eval
     /// (`contiguous_eval` — the host-computed Det/NonZero/Unique ops) is illegal and must fail the
@@ -1291,6 +1294,9 @@ impl<'a> TranslationContext<'a> {
             patched_alias_outputs: HashSet::new(),
             borrowed_runtime_inputs: false,
             host_alias_publication: Default::default(),
+            host_attention: None,
+            host_attention_rows: HashSet::new(),
+            registered_host_aliases: HashSet::new(),
             in_general_trace: false,
             capture_deferral: None,
             compiled_kv_present: Vec::new(),
@@ -1631,7 +1637,7 @@ impl<'a> TranslationContext<'a> {
         self.frozen_views.remove(&o.name);
     }
 
-    fn profiling_host_alias_materialization(&self) -> bool {
+    pub(crate) fn profiling_host_alias_materialization(&self) -> bool {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         !self.host_alias_publication.outputs.is_empty()
             && *ENABLED.get_or_init(|| {
@@ -2097,6 +2103,7 @@ impl<'a> TranslationContext<'a> {
                                 );
                             }
                             self.borrowed_runtime_inputs = true;
+                            self.registered_host_aliases.insert(r.ctx_index);
                             let raw = array.as_raw();
                             self.env.insert(r.name.clone(), raw);
                             return Ok(raw);
@@ -3706,8 +3713,26 @@ impl<'a> TranslationContext<'a> {
         result
     }
 
+    pub(crate) fn bind_host_attention_row(&mut self, output: &OutRef, row: mlxsys::mlx_array) {
+        self.bind(output, row);
+        self.host_attention_rows.insert(output.name.clone());
+    }
+
+    pub(crate) fn has_host_attention_region(&self, nodes: &[NodeDesc]) -> bool {
+        self.host_attention.is_some_and(|regions| {
+            nodes
+                .iter()
+                .any(|node| regions.contains_active(node.node_id, &self.host_alias_publication))
+        })
+    }
+
     pub(crate) fn translate_nodes(&mut self, nodes: &[NodeDesc]) -> Result<(), MlxError> {
         for node in nodes {
+            if let Some(regions) = self.host_attention
+                && regions.translate(node, self)?
+            {
+                continue;
+            }
             crate::registry::translate(self, node)?;
         }
         Ok(())
@@ -3948,7 +3973,7 @@ impl<'a> TranslationContext<'a> {
     fn copy_out(&self, o: &OutRef, a: mlxsys::mlx_array) -> Result<(), MlxError> {
         if let Some(interval) = self.host_alias_publication.outputs.get(&o.name) {
             let array = std::mem::ManuallyDrop::new(Array::from_raw(a));
-            return interval.publish(o, &array);
+            return interval.publish(o, &array, self.host_attention_rows.contains(&o.name));
         }
         let delta = self.kv_deltas.get(&o.name).copied();
         copy_out_raw_delta(self.ort_api, self.kctx, o, a, delta)
