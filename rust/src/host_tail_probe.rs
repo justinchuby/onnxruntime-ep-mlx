@@ -247,21 +247,121 @@ impl SplitAttention {
                 );
             }
         }
-        let history_raw = history.each_ref().map(|kv| ctx.keep(kv.prefix(base)));
-        let y = retained_tail_attention(
-            ctx,
-            q,
-            history_raw,
-            tail,
-            mask,
-            (&positions, *capacity),
-            attr_scale(node, *width),
-        )?;
+        let scale = attr_scale(node, *width);
+        #[cfg(nxrt_resources)]
+        let exact = self.try_exact_metal(ctx, call, &history, q, tail, mask, base, scale)?;
+        #[cfg(not(nxrt_resources))]
+        let exact = None;
+        let y = if let Some(y) = exact {
+            y
+        } else {
+            let history_raw = history.each_ref().map(|kv| ctx.keep(kv.prefix(base)));
+            retained_tail_attention(
+                ctx,
+                q,
+                history_raw,
+                tail,
+                mask,
+                (&positions, *capacity),
+                scale,
+            )?
+        };
         for (writer, candidate) in self.writers.iter().zip(tail) {
             ctx.bind(&writer.present, candidate);
         }
         ctx.bind(&self.output, y);
         Ok(())
+    }
+
+    #[cfg(nxrt_resources)]
+    #[allow(clippy::too_many_arguments)]
+    fn try_exact_metal(
+        &self,
+        ctx: &mut TranslationContext<'_>,
+        call: &Invocation<'_>,
+        history: &[Host; 2],
+        q: mlx::mlx_array,
+        tail: [mlx::mlx_array; 2],
+        mask: mlx::mlx_array,
+        base: i32,
+        scale: f32,
+    ) -> Result<Option<mlx::mlx_array>, MlxError> {
+        let mode = std::env::var("NXRT_STAGED_KV_TAIL_EXACT_METAL_PROBE").ok();
+        if !matches!(mode.as_deref(), Some("1" | "fail")) {
+            return Ok(None);
+        }
+        let import = |i: usize| -> Result<_, MlxError> {
+            let Some(owner) = call
+                .resources
+                .retain_input_backing(self.writers[i].history)?
+            else {
+                return Ok(None);
+            };
+            let Some(array) = owner.import(&history[i].shape, mlx::mlx_dtype__MLX_FLOAT16)? else {
+                return Ok(None);
+            };
+            if array.data_bytes().cast() != history[i].data.cast_const() {
+                return Err(
+                    "MLX exact tail: imported data does not match the retained history address"
+                        .into(),
+                );
+            }
+            Ok(Some(array))
+        };
+        let (Some(key), Some(value)) = (import(0)?, import(1)?) else {
+            return Ok(None);
+        };
+        let _exact = crate::trace::tracer().phase("test_staged_kv_tail_exact_metal");
+        let shape = ctx.shape_of(q);
+        if !(32..=256).contains(&shape[3]) || shape[3] % 32 != 0 || !scale.is_finite() {
+            return Err(
+                "MLX exact tail: use finite scale and head width divisible by 32 up to 256".into(),
+            );
+        }
+        let q = ctx.contiguous_eval(q)?;
+        let [k, v] = tail;
+        let [k, v] = [ctx.contiguous_eval(k)?, ctx.contiguous_eval(v)?];
+        let inputs = [q, key.as_raw(), value.as_raw(), k, v, mask];
+        let mut output = vec![0.0_f32; ctx.size_of(q)];
+        let mut error = [0; 1024];
+        unsafe extern "C" {
+            fn nxrt_mlx_exact_tail_probe(
+                inputs: *const mlx::mlx_array,
+                body: *const std::ffi::c_char,
+                base: i32,
+                scale: f32,
+                fail_after_commit: bool,
+                output: *mut f32,
+                output_count: usize,
+                error: *mut std::ffi::c_char,
+                error_capacity: usize,
+            ) -> i32;
+        }
+        let body = concat!(include_str!("ops/attention/retained_tail.metal"), "\0");
+        // The two imported arrays stay local; no lazy MLX node can access them.
+        // The direct Metal call joins its exact command on every post-commit exit.
+        if unsafe {
+            nxrt_mlx_exact_tail_probe(
+                inputs.as_ptr(),
+                body.as_ptr().cast(),
+                base,
+                scale,
+                mode.as_deref() == Some("fail"),
+                output.as_mut_ptr(),
+                output.len(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        } != 0
+        {
+            let error = unsafe { std::ffi::CStr::from_ptr(error.as_ptr()) };
+            return Err(format!("MLX exact tail: {}", error.to_string_lossy()));
+        }
+        Ok(Some(ctx.from_host(
+            output.as_ptr().cast(),
+            &shape,
+            mlx::mlx_dtype__MLX_FLOAT32,
+        )))
     }
 }
 

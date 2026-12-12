@@ -153,6 +153,21 @@ fn main() {
             .compile("nxrt_mlx_completion_probe");
     }
 
+    if env::var_os("CARGO_FEATURE_COMPACT_TAIL_TEST_PROBE").is_some()
+        && env::var_os("NXRT_RESOURCE_INCLUDE_DIR").is_some()
+    {
+        println!("cargo:rerun-if-changed=native/exact_tail_probe.mm");
+        cc::Build::new()
+            .cpp(true)
+            .file("native/exact_tail_probe.mm")
+            .include(format!("{mlx}/include"))
+            .include(format!("{mlxc}/include"))
+            .flag("-std=c++20")
+            .flag("-fobjc-arc")
+            .flag("-fobjc-arc-exceptions")
+            .compile("nxrt_mlx_exact_tail_probe");
+    }
+
     // EP-local MLX C++ primitives (src/*.cpp). They link against the same libmlx.
     println!("cargo:rerun-if-changed=src/exact_qgemv.cpp");
     println!("cargo:rerun-if-changed=src/decode_attention.cpp");
