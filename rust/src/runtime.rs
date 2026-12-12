@@ -435,16 +435,6 @@ unsafe fn compute_body(
                 .as_raw()
         };
 
-        #[cfg(all(feature = "completion-test-probe", nxrt_resources))]
-        {
-            let probe_stream = Stream::retained(stream);
-            let outcome = probe_stream.and_then(|stream| {
-                crate::completion_probe::inject(resources, info.ort_api, kctx, &stream)
-            });
-            if let Err(error) = outcome {
-                return ep_fail_status(api, error);
-            }
-        }
         let tr = crate::trace::tracer();
         tr.note_thread("mlx.ep.compute");
         let _region = tr.subgraph_region(plan.nodes.len());
@@ -454,6 +444,22 @@ unsafe fn compute_body(
             Ok(publication) => publication,
             Err(error) => return ep_fail_status(api, error),
         };
+        #[cfg(all(feature = "completion-test-probe", nxrt_resources))]
+        {
+            let probe_stream = Stream::retained(stream);
+            let outcome = probe_stream.and_then(|stream| {
+                crate::completion_probe::inject(
+                    resources,
+                    info.ort_api,
+                    kctx,
+                    publication.inputs.first().copied().unwrap_or(0),
+                    &stream,
+                )
+            });
+            if let Err(error) = outcome {
+                return ep_fail_status(api, error);
+            }
+        }
         let host_alias = !publication.outputs.is_empty();
         let native_batch_supported = !plan.native_attention_decode
             || crate::compiled::detect_batch_size(info.ort_api, kctx, &plan) == Some(1);

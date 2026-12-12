@@ -1759,6 +1759,11 @@ impl<'a> TranslationContext<'a> {
         rows: &[usize],
         output: Option<&OutRef>,
     ) -> Result<mlxsys::mlx_array, MlxError> {
+        if !self.host_alias_publication.outputs.is_empty() {
+            return Err(
+                "MLX Host alias requires writes to use the validated interval publication".into(),
+            );
+        }
         let a = self.contiguous(a)?;
         self.env.insert(input.name.clone(), a);
         self.frozen_views.remove(&input.name);
@@ -1821,6 +1826,11 @@ impl<'a> TranslationContext<'a> {
         rows: &[usize],
         output: Option<&OutRef>,
     ) -> Result<mlxsys::mlx_array, MlxError> {
+        if !self.host_alias_publication.outputs.is_empty() {
+            return Err(
+                "MLX Host alias requires writes to use the validated interval publication".into(),
+            );
+        }
         self.env.insert(input.name.clone(), updated);
         self.frozen_views.remove(&input.name);
         if input.source == Src::Intermediate {
@@ -2008,8 +2018,25 @@ impl<'a> TranslationContext<'a> {
                     .map(|&d| dim_i32(d))
                     .collect::<Result<_, _>>()?;
                 if self.host_alias_publication.inputs.contains(&r.ctx_index) {
-                    // Do not expose the committed destination to donation,
-                    // fallback kernels or failed asynchronous evaluation.
+                    // Import only the original, registered allocation. The native
+                    // import attaches a non-donatable Data owner to the Metal buffer,
+                    // and the failure barrier can quarantine that same owner.
+                    #[cfg(nxrt_resources)]
+                    if let Some(owner) = self.resources.retain_input_backing(r.ctx_index)?
+                        && let Some(array) = owner.import(&ishape, mlx_dtype_from_onnx(dtype))?
+                    {
+                        if array.data_bytes().cast::<std::ffi::c_void>() != data {
+                            return Err(format!(
+                                "MLX Host alias input '{}' imported a different backing address",
+                                r.name
+                            ));
+                        }
+                        let raw = self.keep_input(array);
+                        self.env.insert(r.name.clone(), raw);
+                        return Ok(raw);
+                    }
+                    // Scoped pointers and unimportable layouts keep the owning
+                    // protection path, even when the output can publish a delta.
                     let trace = crate::trace::tracer();
                     let _copy = trace.phase("host_alias_copy_in");
                     let array = Array::from_data(data, &ishape, mlx_dtype_from_onnx(dtype));
