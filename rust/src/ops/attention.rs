@@ -363,6 +363,102 @@ fn decode_attention(
     })
 }
 
+/// Shape-keyed Metal primitive only; the compiled partition must prove the
+/// split topology and own or synchronize borrowed storage before returning.
+#[allow(dead_code, reason = "Host-tail partition admission is not wired yet")]
+fn retained_tail_attention(
+    ctx: &mut TranslationContext,
+    q: mlx::mlx_array,
+    history: [mlx::mlx_array; 2],
+    tail: [mlx::mlx_array; 2],
+    mask: mlx::mlx_array,
+    positions: &[i64],
+    scale: f32,
+) -> Result<mlx::mlx_array, MlxError> {
+    let qs = ctx.shape_of(q);
+    let hs = ctx.shape_of(history[0]);
+    let ([1, heads, rows, width], [1, kv_heads, capacity, kv_width]) =
+        (qs.as_slice(), hs.as_slice())
+    else {
+        return Err("retained-tail attention: expected rank-4 batch-one BNSH Q and history".into());
+    };
+    let fp32 = mlx::mlx_dtype__MLX_FLOAT32;
+    let fp16 = mlx::mlx_dtype__MLX_FLOAT16;
+    let grid_x = heads.checked_mul(32).filter(|x| *x > 0);
+    let Some(grid_x) = grid_x else {
+        return Err("retained-tail attention: query heads exceed the Metal grid bounds".into());
+    };
+    if *rows <= 0
+        || *kv_heads <= 0
+        || heads % kv_heads != 0
+        || !(32..=256).contains(width)
+        || width % 32 != 0
+        || width != kv_width
+        || !scale.is_finite()
+        || ctx.dtype_of(q) != fp32
+        || ctx.shape_of(history[1]) != hs
+        || tail
+            .iter()
+            .any(|&a| ctx.shape_of(a) != [1, *kv_heads, *rows, *width])
+        || history
+            .iter()
+            .chain(&tail)
+            .any(|&a| ctx.dtype_of(a) != fp16)
+    {
+        return Err("retained-tail attention: use FP32 Q, finite scale, matching FP16 K/V, grouped heads, and a head width divisible by 32 up to 256".into());
+    }
+    let base = positions
+        .first()
+        .and_then(|&position| i32::try_from(position).ok())
+        .filter(|&base| base >= 0)
+        .filter(|&base| base.checked_add(*rows).is_some_and(|end| end <= *capacity))
+        .filter(|&base| {
+            positions.len() == *rows as usize
+                && positions
+                    .iter()
+                    .copied()
+                    .eq(i64::from(base)..i64::from(base) + i64::from(*rows))
+        })
+        .ok_or("retained-tail attention: positions must give one contiguous draft append within history capacity")?;
+    let ms = ctx.shape_of(mask);
+    if !matches!(
+        ms.as_slice(),
+        [1, mh, mr, mk] if (*mh == 1 || mh == heads) && mr == rows && *mk >= base + rows
+    ) || ctx.dtype_of(mask) != mlx::mlx_dtype__MLX_BOOL
+    {
+        return Err("retained-tail attention: use a boolean [1, 1 or Hq, rows, keys] mask covering all logical keys".into());
+    }
+    if !crate::mlx::metal::is_gpu(ctx)? {
+        return Err("retained-tail attention: select an MLX Metal GPU stream".into());
+    }
+    let base = ctx.scalar_i32(base);
+    let scale = ctx.scalar_f32(scale);
+    crate::mlx::metal::Kernel {
+        name: c"onnxruntime_mlx_retained_tail_attention",
+        source: include_str!("attention/retained_tail.metal"),
+        header: "",
+        templates: &[("D", *width)],
+        shape: &qs,
+        dtype: fp32,
+        grid: [grid_x, *rows, 1],
+        group: [32, 1, 1],
+    }
+    .run_with_layout(
+        ctx,
+        &[
+            ("q", q),
+            ("history_k", history[0]),
+            ("history_v", history[1]),
+            ("tail_k", tail[0]),
+            ("tail_v", tail[1]),
+            ("mask", mask),
+            ("base", base),
+            ("scale", scale),
+        ],
+        false,
+    )
+}
+
 /// Dispatch SDPA over the (mutually exclusive) causal / array-mask / no-mask cases.
 // The dispatch needs all kernel inputs to preserve the separate mask cases.
 #[allow(clippy::too_many_arguments)]
@@ -5262,6 +5358,167 @@ mod tests {
         bind_float(&mut ctx, "mask", &[2], &[f32::NEG_INFINITY; 2]);
         super::attention_op(&mut ctx, &node).unwrap();
         assert_output(&mut ctx, "y", &[1, 2, 1, 64], &[0.; 128]);
+    }
+
+    #[test]
+    fn retained_tail_attention_matches_dense_reference_on_metal() {
+        use super::{retained_tail_attention, slice};
+        use crate::ops::test_helpers::*;
+
+        const H: usize = 4;
+        const KV: usize = 2;
+        const R: usize = 3;
+        const P: usize = 2;
+        const C: usize = 8;
+        const D: usize = 64;
+
+        let stream = Stream::new_default_gpu();
+        let mut plan = Plan::new(vec![]);
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        let q_data: Vec<f32> = (0..H * R)
+            .flat_map(|i| {
+                (0..D).map(move |d| match d {
+                    0 => 1.0 + (i + 1) as f32 * 0.000_03,
+                    1 => 1.0,
+                    _ => ((i * 13 + d * 17) % 31) as f32 / 32.0 - 0.5,
+                })
+            })
+            .collect();
+        let k = |head, pos, d| match d {
+            0 => 2048.0 * (pos as f32 - 1.0),
+            1 => -2048.0 * (pos as f32 - 1.0),
+            _ => ((head * 11 + pos * 19 + d * 7) % 29) as f32 / 32.0 - 0.5,
+        };
+        let v = |head, pos, d| ((head * 7 + pos * 11 + d * 13) % 23) as f32 / 8.0 - 1.0;
+        let visible = |head, row, pos| {
+            (head, row) != (0, 1) && ((head + row + pos) % 3 != 0 || pos > P + row)
+        };
+        let make_kv = |ctx: &mut TranslationContext, f: fn(usize, usize, usize) -> f32, history| {
+            let len = if history { C + 1 } else { R };
+            let data: Vec<_> = (0..KV)
+                .flat_map(|h| {
+                    (0..len).flat_map(move |p| {
+                        (0..D).map(move |d| {
+                            let value = if !history {
+                                f(h, P + p, d)
+                            } else if p < P {
+                                f(h, p, d)
+                            } else {
+                                f32::NAN
+                            };
+                            half::f16::from_f32(value)
+                        })
+                    })
+                })
+                .collect();
+            let a = ctx.keep(Array::from_data(
+                data.as_ptr().cast(),
+                &[1, KV as i32, len as i32, D as i32],
+                mlx::mlx_dtype__MLX_FLOAT16,
+            ));
+            if history {
+                slice(ctx, a, &[0; 4], &[1, KV as i32, C as i32, D as i32]).unwrap()
+            } else {
+                a
+            }
+        };
+        let history = [make_kv(&mut ctx, k, true), make_kv(&mut ctx, v, true)];
+        let tail = [make_kv(&mut ctx, k, false), make_kv(&mut ctx, v, false)];
+        let shape = [1, H as i32, R as i32, D as i32];
+        let q = ctx.keep(Array::from_data(
+            q_data.as_ptr().cast(),
+            &shape,
+            mlx::mlx_dtype__MLX_FLOAT32,
+        ));
+        let mask: Vec<bool> = (0..H)
+            .flat_map(|h| (0..R).flat_map(move |r| (0..C).map(move |p| visible(h, r, p))))
+            .collect();
+        let mask = ctx.keep(Array::from_data(
+            mask.as_ptr().cast(),
+            &[1, H as i32, R as i32, C as i32],
+            mlx::mlx_dtype__MLX_BOOL,
+        ));
+        let scale = 0.25;
+        let positions = [P as i64, P as i64 + 1, P as i64 + 2];
+        let y =
+            retained_tail_attention(&mut ctx, q, history, tail, mask, &positions, scale).unwrap();
+        ctx.bind(&output("y"), y);
+
+        let mut expected = Vec::new();
+        for head in 0..H {
+            let kv_head = head / (H / KV);
+            for row in 0..R {
+                let query = &q_data[(head * R + row) * D..][..D];
+                let scores: Vec<_> = (0..=P + row)
+                    .filter(|&p| visible(head, row, p))
+                    .map(|p| {
+                        let dot = (0..D)
+                            .map(|d| f64::from(query[d]) * f64::from(k(kv_head, p, d)))
+                            .sum::<f64>();
+                        (p, dot * f64::from(scale))
+                    })
+                    .collect();
+                let max = scores
+                    .iter()
+                    .map(|&(_, s)| s)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let weights: Vec<_> = scores.iter().map(|&(p, s)| (p, (s - max).exp())).collect();
+                let total: f64 = weights.iter().map(|&(_, w)| w).sum();
+                expected.extend((0..D).map(|d| {
+                    if total == 0.0 {
+                        0.0
+                    } else {
+                        (weights
+                            .iter()
+                            .map(|&(p, w)| w * f64::from(v(kv_head, p, d)))
+                            .sum::<f64>()
+                            / total) as f32
+                    }
+                }));
+            }
+        }
+        assert_eq!(ctx.shape_of(y), shape);
+        let y = ctx.contiguous_eval(y).unwrap();
+        let actual =
+            unsafe { std::slice::from_raw_parts(mlx::mlx_array_data_float32(y), expected.len()) };
+        for (i, (&a, &e)) in actual.iter().zip(&expected).enumerate() {
+            // The deliberately cancelling FP32 dot products round differently than the f64 oracle.
+            assert!((a - e).abs() <= 1e-4, "output[{i}]: {a} != {e}");
+        }
+        assert!(actual[D..2 * D].iter().all(|a| a.to_bits() == 0));
+
+        let first_only = ctx.keep(Array::from_data(
+            [true, false, false, true, false, false, true, false, false]
+                .as_ptr()
+                .cast(),
+            &[1, 1, R as i32, R as i32],
+            mlx::mlx_dtype__MLX_BOOL,
+        ));
+        let y = retained_tail_attention(&mut ctx, q, history, tail, first_only, &[0, 1, 2], scale)
+            .unwrap();
+        ctx.bind(&output("y"), y);
+        let first_values: Vec<_> = (0..H * R)
+            .flat_map(|i| (0..D).map(move |d| v(i / R / (H / KV), P, d)))
+            .collect();
+        assert_output(&mut ctx, "y", &shape, &first_values);
+
+        for invalid in [&[][..], &[-1, 0, 1], &[2, 4, 5], &[6, 7, 8], &[i64::MAX; 3]] {
+            let err = retained_tail_attention(&mut ctx, q, history, tail, mask, invalid, scale)
+                .unwrap_err();
+            assert!(err.contains("contiguous draft append"), "{err}");
+        }
+        let short_mask =
+            slice(&mut ctx, mask, &[0; 4], &[1, H as i32, R as i32, P as i32]).unwrap();
+        let err =
+            retained_tail_attention(&mut ctx, q, history, tail, short_mask, &positions, scale)
+                .unwrap_err();
+        assert!(err.contains("mask covering all logical keys"), "{err}");
     }
 
     #[test]

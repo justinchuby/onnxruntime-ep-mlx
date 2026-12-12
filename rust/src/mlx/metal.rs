@@ -54,6 +54,15 @@ impl Kernel<'_> {
         ctx: &mut TranslationContext,
         inputs: &[(&str, mlx::mlx_array)],
     ) -> Result<mlx::mlx_array, MlxError> {
+        self.run_with_layout(ctx, inputs, true)
+    }
+
+    pub fn run_with_layout(
+        &self,
+        ctx: &mut TranslationContext,
+        inputs: &[(&str, mlx::mlx_array)],
+        ensure_row_contiguous: bool,
+    ) -> Result<mlx::mlx_array, MlxError> {
         let names = inputs.iter().map(|(name, _)| *name).collect::<Vec<_>>();
         let names = VectorString::new(&names)?;
         let outputs = VectorString::new(&["y"])?;
@@ -66,7 +75,7 @@ impl Kernel<'_> {
                 outputs.as_raw(),
                 source.as_ptr(),
                 header.as_ptr(),
-                true,
+                ensure_row_contiguous,
                 false,
             )
         });

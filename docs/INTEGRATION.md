@@ -88,6 +88,16 @@ attends over the past view and the new row with an EP-local Metal kernel
 the prefix each token; set `ONNXRUNTIME_EP_MLX_NO_DECODE_ATTENTION=1` to use
 concatenation and MLX SDPA.
 
+The internal retained-tail Metal primitive is separate from single-token
+decode. It takes strided FP16 history and candidate K/V, FP32 queries, and a
+boolean visibility mask. It applies the mask and causal bounds before loading
+K/V, returns zero for fully masked rows, and produces only the FP32 attention
+output. It does not construct an updated KV buffer or cast the full history.
+No compiled partition uses this primitive yet. The EP does not advertise
+`nxrt_query_host_kv_tail_v1`; that requires proven partition topology, compact
+bound K/V writes, and synchronous completion or quarantine of provider-owned
+staging.
+
 ## Compilation and precision
 
 When nxrt admits a scoped Metal arena of at least 2 GiB, MLX uses command
