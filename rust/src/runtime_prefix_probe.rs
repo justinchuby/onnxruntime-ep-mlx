@@ -85,7 +85,7 @@ fn prove_profile(
     let [output] = node.outputs.as_slice() else {
         return None;
     };
-    if !output.external || output.ctx_index != 0 || node.ints.get("softmax_precision") != Some(&1) {
+    if !output.external || output.ctx_index != 0 {
         return None;
     }
     let runtime = |input: &TensorRef| {

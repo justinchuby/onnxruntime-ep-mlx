@@ -174,6 +174,13 @@ control and the unguarded direct primitive differed for visible minus-infinite
 scores, including when V was nonfinite. This gate does not change v2, ordinary
 plugin admission, or decoder scheduling.
 
+The test-only seal uses the ordinary FP32 Attention precision rule: omitted
+or explicit FP32 softmax precision is eligible for the FP32 profile; explicit
+FP16 or BF16 is not. A geometry-matched synthetic Qwen4 control compares
+short committed prefixes against eager full-capacity Scatter/Cast/Attention
+with a Bool mask, including sparse and all-false visibility. It does not load
+the model or exercise the full 4096-step horizon.
+
 Eligible BF16 INT4/INT8 prefill matmuls (block size 32/64/128, at least 32 rows)
 use stock MLX's FP16 compute path by default. Set
 `ONNXRUNTIME_EP_MLX_BF16_QMM_FP16=0` to disable it.

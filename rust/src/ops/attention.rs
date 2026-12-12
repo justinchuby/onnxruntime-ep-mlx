@@ -1812,6 +1812,12 @@ fn attention_zero_fully_masked_rows(
     ctx.where_(all_masked, zero, values)
 }
 
+fn attention_uses_fp32_softmax(node: &NodeDesc) -> bool {
+    node.ints.get("softmax_precision").is_none_or(|&precision| {
+        mlx_softmax_precision(Some(precision)) == Some(mlx::mlx_dtype__MLX_FLOAT32)
+    })
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "explicit attention tensors and head/cache geometry"
@@ -1844,9 +1850,7 @@ fn attention_qk_output_op(
         && scale_value > 0.0
         && n.floats.get("softcap").copied().unwrap_or(0.0) == 0.0
         && n.outputs.get(3).is_none_or(|output| output.name.is_empty())
-        && n.ints
-            .get("softmax_precision")
-            .is_none_or(|&precision| precision == 1)
+        && attention_uses_fp32_softmax(n)
         && crate::mlx::metal::is_gpu(ctx)?
     {
         // Keep broadcast and grouped heads implicit in MLX. A short ONNX
@@ -2003,11 +2007,9 @@ pub(crate) fn prefix_attention_header(node: &NodeDesc) -> bool {
         || !matches!(node.outputs.as_slice(), [output, tail @ ..]
             if !output.name.is_empty() && output.otype == FLOAT
                 && tail.iter().all(|out| out.name.is_empty()))
+        || !attention_uses_fp32_softmax(node)
         || !node.ints.iter().all(|(attr, &value)| {
-            matches!(
-                (attr.as_str(), value),
-                ("is_causal", 0) | ("softmax_precision", 1)
-            )
+            attr == "softmax_precision" || (attr == "is_causal" && value == 0)
         })
         || !node
             .floats
