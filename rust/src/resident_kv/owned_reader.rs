@@ -17,13 +17,14 @@ use std::{
 unsafe extern "C" {
     fn nxrt_mlx_fp16_prefix_acquire_current(pair: *mut c_void, out: *mut *mut c_void) -> i32;
     fn nxrt_mlx_fp16_prefix_can_seal(pair: *mut c_void) -> bool;
-    fn nxrt_mlx_fp16_prefix_compare_last_row(
+    fn nxrt_mlx_fp16_prefix_compare_row(
         pair: *const c_void,
         end: i32,
+        row: i32,
         key: *const u8,
         value: *const u8,
         bytes: usize,
-    ) -> bool;
+    ) -> i32;
     fn nxrt_mlx_fp16_prefix_attention(
         output: *mut mlx::mlx_array,
         query: mlx::mlx_array,
@@ -43,20 +44,24 @@ pub(super) struct ReaderSeal {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nxrt_mlx_probe_compare_joined_prefix_row_v1(
+unsafe extern "C" fn nxrt_mlx_probe_compare_joined_prefix_row_v2(
     pair: *const c_void,
     end: i32,
+    row: i32,
     key: *const u8,
     value: *const u8,
     bytes: usize,
-) -> bool {
+) -> i32 {
     let Some(pair) = (unsafe { pair.cast::<Pair>().as_ref() }) else {
-        return false;
+        return -1;
     };
-    !pair.unavailable
-        && pair.thread == thread::current().id()
-        && pair.owned_reader.as_ref().is_some_and(|reader| !reader.pending)
-        && unsafe { nxrt_mlx_fp16_prefix_compare_last_row(pair.raw, end, key, value, bytes) }
+    if pair.unavailable
+        || pair.thread != thread::current().id()
+        || !pair.owned_reader.as_ref().is_some_and(|reader| !reader.pending)
+    {
+        return -1;
+    }
+    unsafe { nxrt_mlx_fp16_prefix_compare_row(pair.raw, end, row, key, value, bytes) }
 }
 
 #[unsafe(no_mangle)]

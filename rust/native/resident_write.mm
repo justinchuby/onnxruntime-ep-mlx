@@ -492,23 +492,27 @@ extern "C" void nxrt_mlx_fp16_prefix_destroy(void* pair) noexcept {
 }
 
 #ifdef NXRT_MLX_RESIDENT_WRITE_TEST
-extern "C" bool nxrt_mlx_fp16_prefix_compare_last_row(
-    const void* raw, int32_t end, const void* key, const void* value, size_t bytes) noexcept {
+extern "C" int32_t nxrt_mlx_fp16_prefix_compare_row(
+    const void* raw, int32_t end, int32_t row, const void* key, const void* value, size_t bytes) noexcept {
   const auto& pair = *static_cast<const PrefixPair*>(raw);
-  if (!pair.available() || end <= 0 || end != pair.committed || !key || !value) return false;
+  if (!pair.available() || row < 0 || row >= end || end != pair.committed || !key || !value) return -1;
   const size_t row_bytes = static_cast<size_t>(pair.width) * sizeof(uint16_t);
-  if (bytes != row_bytes * static_cast<size_t>(pair.heads)) return false;
+  if (bytes != row_bytes * static_cast<size_t>(pair.heads)) return -1;
   const std::array expected{static_cast<const uint8_t*>(key), static_cast<const uint8_t*>(value)};
+  int32_t mismatches = 0;
   for (size_t port = 0; port < expected.size(); ++port) {
     const auto& target = pair.owners[port];
     const auto* buffer = static_cast<const uint8_t*>(target->buffer.contents);
-    if (!buffer || target->readers.load() != 0) return false;
+    if (!buffer || target->readers.load() != 0) return -1;
     for (size_t head = 0; head < static_cast<size_t>(pair.heads); ++head) {
-      const size_t offset = (head * pair.capacity + end - 1) * row_bytes;
-      if (std::memcmp(buffer + offset, expected[port] + head * row_bytes, row_bytes) != 0) return false;
+      const size_t offset = (head * pair.capacity + row) * row_bytes;
+      if (std::memcmp(buffer + offset, expected[port] + head * row_bytes, row_bytes) != 0) {
+        mismatches |= 1 << port;
+        break;
+      }
     }
   }
-  return true;
+  return mismatches;
 }
 #endif
 
