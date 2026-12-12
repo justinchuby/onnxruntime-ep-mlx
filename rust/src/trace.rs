@@ -731,6 +731,21 @@ impl MlxTracer {
         s.copy_wrap_bytes += bytes;
     }
 
+    pub fn record_host_alias_copy_in(&self, input: &str, bytes: u64) {
+        self.record_copy_wrap(bytes);
+        if self.is_enabled() {
+            self.ctx.instant(
+                "mlx.host_alias_copy_in",
+                "ep.input",
+                Some(
+                    Args::new()
+                        .with("input", input.to_owned())
+                        .with("bytes", bytes),
+                ),
+            );
+        }
+    }
+
     /// **Memory view + timing** — record one boundary output copy-out: whether it was a delta
     /// write (new-rows-only, the shared-KV win) or a full copy, the bytes moved, and the copy
     /// wall time. Folds into the summary (`copy` phase + delta/full split); emits a

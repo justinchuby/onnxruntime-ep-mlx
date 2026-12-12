@@ -108,6 +108,7 @@ struct SubgraphComputeInfo {
     // Held only while `run_gate` is held. This second lock makes the mutation
     // boundary explicit at the Plan owner and protects teardown assumptions.
     plan: Mutex<Plan>,
+    host_aliases: Vec<crate::host_alias::Binding>,
 }
 
 impl SubgraphComputeInfo {
@@ -128,6 +129,14 @@ impl SubgraphComputeInfo {
             run_stream: Mutex::new(None),
             decode_stream: Mutex::new(None),
             run_gate: RunGate::new(),
+            host_aliases: if host.has_immutable_source_api() {
+                plan.nodes
+                    .iter()
+                    .filter_map(crate::host_alias::Binding::recognize)
+                    .collect()
+            } else {
+                Vec::new()
+            },
             plan: Mutex::new(plan),
         }))
     }
@@ -156,6 +165,46 @@ pub(crate) unsafe fn semantic_state(
     let owner = unsafe { &*info.cast::<SubgraphComputeInfo>() };
     let plan = owner.plan.try_lock().map_err(|_| "MLX semantic query: compiled plan is busy or poisoned; query only after Compile and before execution".to_string())?;
     Ok(plan.semantic_state())
+}
+
+/// Cold Host write-range declaration for the live compiled partition.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn nxrt_query_host_alias_v1(
+    info: *const ort::OrtNodeComputeInfo,
+    input: *const std::ffi::c_char,
+    output: *const std::ffi::c_char,
+    slot: *const std::ffi::c_char,
+    axis: u32,
+    rows: u32,
+) -> i32 {
+    if axis != 2 || rows != 1 || input.is_null() || output.is_null() || slot.is_null() {
+        return 0;
+    }
+    std::panic::catch_unwind(|| {
+        let Some(base) = (unsafe { info.as_ref() }) else {
+            return 0;
+        };
+        if !base.Compute.is_some_and(|callback| {
+            std::ptr::fn_addr_eq(callback, compute as unsafe extern "C" fn(_, _, _) -> _)
+        }) {
+            return 0;
+        }
+        let owner = unsafe { &*info.cast::<SubgraphComputeInfo>() };
+        let (input, output, slot) = unsafe {
+            (
+                std::ffi::CStr::from_ptr(input),
+                std::ffi::CStr::from_ptr(output),
+                std::ffi::CStr::from_ptr(slot),
+            )
+        };
+        i32::from(
+            owner
+                .host_aliases
+                .iter()
+                .any(|binding| binding.matches(input, output, slot)),
+        )
+    })
+    .unwrap_or(0)
 }
 
 /// Run ownership and serialization for one fused subgraph.
@@ -400,9 +449,15 @@ unsafe fn compute_body(
         tr.note_thread("mlx.ep.compute");
         let _region = tr.subgraph_region(plan.nodes.len());
         tr.sample_gpu_counters();
+        let publication = match crate::host_alias::preflight(info.ort_api, kctx, &info.host_aliases)
+        {
+            Ok(publication) => publication,
+            Err(error) => return ep_fail_status(api, error),
+        };
+        let host_alias = !publication.outputs.is_empty();
         let native_batch_supported = !plan.native_attention_decode
             || crate::compiled::detect_batch_size(info.ort_api, kctx, &plan) == Some(1);
-        if plan.compiled.enabled && seq_len == Some(1) && native_batch_supported {
+        if !host_alias && plan.compiled.enabled && seq_len == Some(1) && native_batch_supported {
             let pre_valid = plan.compiled.valid;
             match crate::compiled::try_compiled(
                 &mut *plan,
@@ -425,7 +480,7 @@ unsafe fn compute_body(
                 Err(message) => return compiled_failure(api, "decode", message),
             }
         }
-        if plan.prefill.enabled && matches!(seq_len, Some(length) if length > 1) {
+        if !host_alias && plan.prefill.enabled && matches!(seq_len, Some(length) if length > 1) {
             let pre_valid = plan.prefill.valid;
             match crate::compiled::try_compiled(
                 &mut *plan,
@@ -451,7 +506,7 @@ unsafe fn compute_body(
                 Err(message) => return compiled_failure(api, "prefill", message),
             }
         }
-        if plan.general.enabled {
+        if !host_alias && plan.general.enabled {
             let pre_valid = plan.general.valid;
             match crate::compiled::try_compiled(
                 &mut *plan,
@@ -489,6 +544,7 @@ unsafe fn compute_body(
         }
 
         let mut context = TranslationContext::new(&mut plan, info.ort_api, kctx, stream, resources);
+        context.host_alias_publication = publication;
         match context.execute() {
             Ok(()) => {
                 tr.record_compute_path(

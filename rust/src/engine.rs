@@ -1230,6 +1230,7 @@ pub struct TranslationContext<'a> {
     scatter_validation: Option<Vec<(mlxsys::mlx_array, i64)>>,
     patched_alias_outputs: HashSet<String>,
     borrowed_runtime_inputs: bool,
+    pub(crate) host_alias_publication: crate::host_alias::Publication,
     /// True while translating inside the GENERAL compiled-subgraph closure trace. In this mode the
     /// dynamic inputs are shapeless tracer placeholders with no host data, so any mid-graph host eval
     /// (`contiguous_eval` — the host-computed Det/NonZero/Unique ops) is illegal and must fail the
@@ -1289,6 +1290,7 @@ impl<'a> TranslationContext<'a> {
             scatter_validation: None,
             patched_alias_outputs: HashSet::new(),
             borrowed_runtime_inputs: false,
+            host_alias_publication: Default::default(),
             in_general_trace: false,
             capture_deferral: None,
             compiled_kv_present: Vec::new(),
@@ -2005,6 +2007,20 @@ impl<'a> TranslationContext<'a> {
                     .iter()
                     .map(|&d| dim_i32(d))
                     .collect::<Result<_, _>>()?;
+                if self.host_alias_publication.inputs.contains(&r.ctx_index) {
+                    // Do not expose the committed destination to donation,
+                    // fallback kernels or failed asynchronous evaluation.
+                    let trace = crate::trace::tracer();
+                    let _copy = trace.phase("host_alias_copy_in");
+                    let array = Array::from_data(data, &ishape, mlx_dtype_from_onnx(dtype));
+                    trace.record_host_alias_copy_in(
+                        &r.name,
+                        (array.size() * array.itemsize()) as u64,
+                    );
+                    let raw = self.keep_input(array);
+                    self.env.insert(r.name.clone(), raw);
+                    return Ok(raw);
+                }
                 if let Some(imported) = self.resources.try_import_immutable_input(
                     r.ctx_index,
                     &ishape,
@@ -3350,7 +3366,8 @@ impl<'a> TranslationContext<'a> {
             if !(-width..width).contains(row) {
                 return Err(format!(
                     "ScatterElements: index {row} outside [-{width}, {}] for output '{}'",
-                    width - 1, output.name
+                    width - 1,
+                    output.name
                 ));
             }
             self.record_kv_present(&output.name, row.rem_euclid(width), 1, input.ctx_index, 0);
@@ -3692,6 +3709,13 @@ impl<'a> TranslationContext<'a> {
     }
 
     fn finish_boundary(&mut self, nodes: &[NodeDesc]) -> Result<(), MlxError> {
+        if !self.host_alias_publication.outputs.is_empty()
+            && (!self.input_writebacks.is_empty() || !self.patched_alias_outputs.is_empty())
+        {
+            return Err(
+                "MLX Host alias publication does not support another input writeback".into(),
+            );
+        }
         // Collect boundary outputs, cast each to its ORT output dtype BEFORE eval so copy-out is a
         // straight typed memcpy, then eval the whole graph in one shot.
         let mut outs = VectorArray::new();
@@ -3712,6 +3736,14 @@ impl<'a> TranslationContext<'a> {
                     ext.push(o.clone());
                 }
             }
+        }
+        if self
+            .host_alias_publication
+            .outputs
+            .keys()
+            .any(|name| !ext.iter().any(|out| out.name == *name))
+        {
+            return Err("MLX Host alias did not produce a certified cache output".into());
         }
         let mut writebacks = Vec::with_capacity(self.input_writebacks.len());
         for writeback in self.input_writebacks.drain(..) {
@@ -3821,6 +3853,10 @@ impl<'a> TranslationContext<'a> {
     /// Create the ORT output tensor with the MLX result shape and memcpy on unified memory. For a
     /// shared-buffer KV `present` output only the newly written rows are copied (delta write).
     fn copy_out(&self, o: &OutRef, a: mlxsys::mlx_array) -> Result<(), MlxError> {
+        if let Some(interval) = self.host_alias_publication.outputs.get(&o.name) {
+            let array = std::mem::ManuallyDrop::new(Array::from_raw(a));
+            return interval.publish(o, &array);
+        }
         let delta = self.kv_deltas.get(&o.name).copied();
         copy_out_raw_delta(self.ort_api, self.kctx, o, a, delta)
     }
@@ -3887,7 +3923,7 @@ pub(crate) fn read_ort_tensor_metadata(
     }
 }
 
-fn read_ort_tensor_raw(
+pub(crate) fn read_ort_tensor_raw(
     api: &ort::OrtApi,
     value: *const ort::OrtValue,
 ) -> Result<(*const c_void, Vec<i64>, ort::ONNXTensorElementDataType), MlxError> {
