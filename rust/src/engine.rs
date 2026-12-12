@@ -255,13 +255,16 @@ pub struct NodeDesc {
 #[derive(Clone)]
 pub(crate) enum ScatterPosition {
     SingleRowHint(TensorRef),
+    #[cfg(any(compact_tail, test))]
     FullBnsh(TensorRef),
 }
 
 impl ScatterPosition {
     fn source_mut(&mut self) -> &mut TensorRef {
         match self {
-            Self::SingleRowHint(source) | Self::FullBnsh(source) => source,
+            Self::SingleRowHint(source) => source,
+            #[cfg(any(compact_tail, test))]
+            Self::FullBnsh(source) => source,
         }
     }
 }
@@ -269,9 +272,9 @@ impl ScatterPosition {
 impl NodeDesc {
     pub(crate) fn scatter_position(&self) -> Option<&TensorRef> {
         match self.scatter_slot.as_deref()? {
-            ScatterPosition::SingleRowHint(source) | ScatterPosition::FullBnsh(source) => {
-                Some(source)
-            }
+            ScatterPosition::SingleRowHint(source) => Some(source),
+            #[cfg(any(compact_tail, test))]
+            ScatterPosition::FullBnsh(source) => Some(source),
         }
     }
 
@@ -2326,7 +2329,12 @@ impl<'a> TranslationContext<'a> {
                 // Body-local initializers may legally shadow an outer/other-branch name. Qualify
                 // copied body constants by their stable owned allocation so branch specialization
                 // cannot reuse a same-named constant from another scope.
-                let cache_key = r.cache_key();
+                let mut cache_key = r.cache_key();
+                // Eager entries may wrap plan-borrowed bytes. A quarantined
+                // compact array must remain valid after the plan is destroyed.
+                if self.requires_staged_backing() {
+                    cache_key.push_str("\0compact-owned");
+                }
                 if let Some(a) = self.plan.cache.get(&cache_key) {
                     return Ok(a.as_raw());
                 }
@@ -2511,7 +2519,11 @@ impl<'a> TranslationContext<'a> {
         let uint8 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
         // Fused FP8 kernels use vector loads; copy rare unaligned payloads into MLX storage.
         let misaligned = !(host.data as usize).is_multiple_of(16);
-        let cache_key = format!("{}\0float8", r.cache_key());
+        let cache_key = if r.source == Src::Initializer && self.requires_staged_backing() {
+            format!("{}\0float8\0compact-owned", r.cache_key())
+        } else {
+            format!("{}\0float8", r.cache_key())
+        };
         let data = if let Some(array) = self.plan.cache.get(&cache_key) {
             array.as_raw()
         } else if count == 0 {
@@ -4553,6 +4565,35 @@ mod tests {
         second.init.as_mut().unwrap().data = data.as_ptr().cast();
         second.init.as_mut().unwrap().owned = Some(data);
         assert_ne!(first.cache_key(), second.cache_key());
+    }
+
+    #[cfg(compact_tail)]
+    #[test]
+    fn compact_initializer_does_not_reuse_eager_borrowed_storage() {
+        let payload = [42.0_f32];
+        let mut input = ctx_input("literal", 0);
+        input.source = Src::Initializer;
+        input.init = Some(InitData {
+            data: payload.as_ptr().cast(),
+            shape: vec![1],
+            dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+            count: 1,
+            owned: None,
+        });
+        let mut plan = Plan::new(vec![]);
+        let eager = Array::from_data_managed(
+            payload.as_ptr().cast(),
+            &[1],
+            mlxsys::mlx_dtype__MLX_FLOAT32,
+        );
+        let eager_handle = eager.as_raw().ctx;
+        plan.cache.insert(input.cache_key(), eager);
+        let mut ctx = empty_context(&mut plan);
+        assert_eq!(ctx.resolve(&input).unwrap().ctx, eager_handle);
+        ctx.stage_compact_runtime_inputs();
+        let staged = ctx.resolve(&input).unwrap();
+        assert_ne!(staged.ctx, eager_handle);
+        assert_eq!(ctx.resolve(&input).unwrap().ctx, staged.ctx);
     }
 
     #[test]

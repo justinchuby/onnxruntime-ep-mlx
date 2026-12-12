@@ -1,4 +1,4 @@
-// Test-only, synchronous Metal submission over retained original K/V buffers.
+// Synchronous Metal submission over retained original K/V buffers.
 #import <Metal/Metal.h>
 #include <mlx/c/array.h>
 #include <mlx/mlx.h>

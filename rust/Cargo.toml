@@ -22,7 +22,7 @@ crate-type = ["cdylib"]
 [features]
 # Fault injection is available only in explicitly built integration fixtures.
 completion-test-probe = []
-# Explicit integration image; never exports the production compact-tail ABI.
+# Explicit integration image; by itself does not export the retained-tail ABI.
 compact-tail-test-probe = []
 # Production opt-in for the compiled canonical Host retained-KV contract.
 retained-kv-tail = []

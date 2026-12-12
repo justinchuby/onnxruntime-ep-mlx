@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Arc;
 
-use onnx_runtime_ir::{DataType, Dim, Graph, NodeId, ValueId};
+#[cfg(any(compact_tail, test))]
+use onnx_runtime_ir::{DataType, Dim, Graph};
+use onnx_runtime_ir::{NodeId, ValueId};
 
 use crate::engine::{
     ConstTensor, InitData, NodeDesc, OutRef, Plan, ScatterPosition, Src, SubgraphDesc, TensorRef,
@@ -61,13 +63,28 @@ pub(crate) unsafe fn build_plan(
         immutable_sources,
     )?;
 
-    recognize_scatter_slots(&mut nodes, &snapshot.ir, &snapshot.value_by_name);
+    recognize_scatter_slots(&mut nodes);
+    #[cfg(all(feature = "retained-kv-tail", nxrt_resources))]
+    let canonical_opt_in = immutable_sources
+        && std::env::var("NXRT_MLX_CANONICAL_RETAINED_TAIL").as_deref() == Ok("1");
+    #[cfg(compact_tail)]
+    if cfg!(feature = "compact-tail-test-probe") || {
+        #[cfg(all(feature = "retained-kv-tail", nxrt_resources))]
+        {
+            canonical_opt_in
+        }
+        #[cfg(not(all(feature = "retained-kv-tail", nxrt_resources)))]
+        {
+            false
+        }
+    } {
+        certify_full_bnsh_writes(&mut nodes, &snapshot.ir, &snapshot.value_by_name);
+    }
     let has_control_flow = any_control_flow(&nodes);
     let has_compile_barrier = has_compile_barrier(&nodes);
     let mut plan = Plan::new(nodes);
     #[cfg(all(feature = "retained-kv-tail", nxrt_resources))]
-    if immutable_sources
-        && std::env::var("NXRT_MLX_CANONICAL_RETAINED_TAIL").as_deref() == Ok("1")
+    if canonical_opt_in
         && let Some(split) = crate::host_tail_probe::SplitPlan::recognize(&plan.nodes)
     {
         plan.canonical_tail = crate::host_tail_probe::CanonicalProof::compile(
@@ -128,8 +145,7 @@ pub(crate) unsafe fn build_plan(
     Ok(plan)
 }
 
-fn recognize_scatter_slots(nodes: &mut [NodeDesc], graph: &Graph, ids: &HashMap<String, ValueId>) {
-    let full_writes = full_bnsh_writes(nodes, graph, ids);
+fn recognize_scatter_slots(nodes: &mut [NodeDesc]) {
     // Unsqueeze changes the index layout, not its scalar value. Preserve a
     // direct Host source when Expand is fed by that common layout-only view.
     let unsqueezed: HashMap<_, _> = nodes
@@ -159,11 +175,7 @@ fn recognize_scatter_slots(nodes: &mut [NodeDesc], graph: &Graph, ids: &HashMap<
             Some((node.outputs.first()?.name.clone(), input.clone()))
         })
         .collect();
-    for (index, node) in nodes.iter_mut().enumerate() {
-        if let Some(position) = full_writes.get(&index) {
-            node.scatter_slot = Some(Box::new(ScatterPosition::FullBnsh(position.clone())));
-            continue;
-        }
+    for node in nodes {
         if node.domain.is_empty()
             && node.op_type == "ScatterElements"
             && node
@@ -179,8 +191,16 @@ fn recognize_scatter_slots(nodes: &mut [NodeDesc], graph: &Graph, ids: &HashMap<
     }
 }
 
+#[cfg(any(compact_tail, test))]
+fn certify_full_bnsh_writes(nodes: &mut [NodeDesc], graph: &Graph, ids: &HashMap<String, ValueId>) {
+    for (index, position) in full_bnsh_writes(nodes, graph, ids) {
+        nodes[index].scatter_slot = Some(Box::new(ScatterPosition::FullBnsh(position)));
+    }
+}
+
 /// Prove a full writer independently of its eventual Attention consumer.
 /// The legacy scalar hint stays available, but must never serve as this proof.
+#[cfg(any(compact_tail, test))]
 fn full_bnsh_writes(
     nodes: &[NodeDesc],
     graph: &Graph,
@@ -1481,7 +1501,8 @@ pub(crate) mod tests {
             }
             nodes.push(n);
         }
-        recognize_scatter_slots(&mut nodes, &graph, &ids);
+        recognize_scatter_slots(&mut nodes);
+        certify_full_bnsh_writes(&mut nodes, &graph, &ids);
         Plan::new(nodes)
     }
 
