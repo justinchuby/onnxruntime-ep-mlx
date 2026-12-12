@@ -17,6 +17,10 @@
 #endif
 
 #ifdef NXRT_MLX_RESIDENT_WRITE_TEST
+#include <bit>
+#include <cmath>
+#include <mlx/c/stream.h>
+#include <mlx/fast.h>
 #include <mlx/mlx.h>
 #include <cstdio>
 #include <cstring>
@@ -514,6 +518,102 @@ extern "C" int32_t nxrt_mlx_fp16_prefix_acquire_current(void* raw, void** out) n
 extern "C" bool nxrt_mlx_fp16_prefix_can_seal(void* raw) noexcept {
   const auto& pair = *static_cast<PrefixPair*>(raw);
   return pair.available() && pair.committed == 0;
+}
+
+extern "C" int nxrt_mlx_fp16_prefix_attention(
+    mlx_array* out, mlx_array q, mlx_array k, mlx_array v, mlx_array mask,
+    float scale, mlx_stream stream, char* error, size_t error_len) noexcept {
+  try {
+    if (!out || !q.ctx || !k.ctx || !v.ctx || !mask.ctx || !stream.ctx) {
+      throw std::invalid_argument("direct prefix attention needs live MLX arrays and a GPU stream");
+    }
+    const auto& qa = *static_cast<const mx::array*>(q.ctx);
+    const auto& ka = *static_cast<const mx::array*>(k.ctx);
+    const auto& va = *static_cast<const mx::array*>(v.ctx);
+    const auto& ma = *static_cast<const mx::array*>(mask.ctx);
+    const auto& s = *static_cast<const mx::Stream*>(stream.ctx);
+    if (qa.ndim() != 4 || ka.ndim() != 4 || s.device.type != mx::Device::gpu ||
+        !std::isfinite(scale) || scale <= 0 || qa.dtype() != mx::float32 ||
+        ka.dtype() != mx::float16 || va.dtype() != mx::float16 || ma.dtype() != mx::uint8) {
+      throw std::invalid_argument("direct prefix attention requires FP32 Q, FP16 K/V, Uint8 visibility and a finite positive scale");
+    }
+    const int hq = qa.shape(1), hkv = ka.shape(1), rows = ka.shape(2), width = qa.shape(3);
+    if (qa.shape(0) != 1 || qa.shape(2) != 1 || hkv <= 0 || hq <= 0 ||
+        hq > std::numeric_limits<int>::max() / 32 || hq % hkv || rows <= 0 ||
+        width <= 0 || width > 256 || width % 32 ||
+        ka.shape() != mx::Shape{1, hkv, rows, width} || va.shape() != ka.shape() ||
+        ma.shape() != mx::Shape{1, 1, 1, rows} || ka.is_donatable() || va.is_donatable()) {
+      throw std::invalid_argument("bind a non-donatable committed BNSH prefix, GQA-compatible Q and exact visibility");
+    }
+
+    // One SIMD group per query head. K/V are read in original strides and
+    // widened only in registers. The only graph output/allocation is Y.
+    static const auto kernel = mx::fast::metal_kernel(
+        "nxrt_resident_fp16_prefix_attention", {"q", "k", "v", "mask"}, {"y"}, R"(
+      constexpr int per_lane = D / 32;
+      const uint lane = thread_index_in_simdgroup;
+      const int head = threadgroup_position_in_grid.x;
+      const int group = head / (q_shape[1] / k_shape[1]);
+      const float scale = as_type<float>(SCALE);
+      const int n = k_shape[2];
+      const auto qp = q + head * q_strides[1];
+      const auto kp = k + group * k_strides[1];
+      const auto vp = v + group * v_strides[1];
+      float q_lane[per_lane], acc[per_lane];
+      for (int j = 0; j < per_lane; ++j) {
+        q_lane[j] = qp[(lane + j * 32) * q_strides[3]];
+        acc[j] = 0.0f;
+      }
+      float largest = -INFINITY, sum = 0.0f;
+      bool visible = false, invalid = false;
+      for (int row = 0; row < n; ++row) {
+        if (mask[row * mask_strides[3]] == 0) continue;
+        visible = true;
+        float dot = 0.0f;
+        for (int j = 0; j < per_lane; ++j) {
+          const int col = lane + j * 32;
+          dot += q_lane[j] * float(kp[row * k_strides[2] + col * k_strides[3]]);
+        }
+        const float score = simd_sum(dot) * scale;
+        if (isnan(score) || score == INFINITY) {
+          invalid = true;
+          break;
+        }
+        if (score == -INFINITY) continue;
+        const float next_max = max(largest, score);
+        const float old_weight = exp(largest - next_max);
+        const float weight = exp(score - next_max);
+        largest = next_max;
+        sum = sum * old_weight + weight;
+        for (int j = 0; j < per_lane; ++j) {
+          const int col = lane + j * 32;
+          acc[j] = acc[j] * old_weight +
+                   weight * float(vp[row * v_strides[2] + col * v_strides[3]]);
+        }
+      }
+      for (int j = 0; j < per_lane; ++j) {
+        y[int64_t(head) * D + lane + j * 32] = !visible ? 0.0f :
+            (invalid || sum == 0.0f ? NAN : acc[j] / sum);
+      }
+    )", "", /*ensure_row_contiguous=*/false);
+    auto outputs = kernel(
+        {qa, ka, va, ma}, {qa.shape()}, {mx::float32}, {hq * 32, 1, 1}, {32, 1, 1},
+        {{"D", width}, {"SCALE", std::bit_cast<int>(scale)}}, std::nullopt, false, s);
+    const auto& bound = outputs.at(0).inputs();
+    if (bound.size() != 4 || bound[0].id() != qa.id() || bound[1].id() != ka.id() ||
+        bound[2].id() != va.id() || bound[3].id() != ma.id()) {
+      throw std::runtime_error("direct prefix Metal primitive did not bind the original inputs");
+    }
+    if (mlx_array_set(out, mlx_array{&outputs.at(0)}) != 0) {
+      throw std::runtime_error("could not publish the direct prefix Metal graph to the MLX array handle");
+    }
+    return 0;
+  } catch (const std::exception& failure) {
+    if (error_len) std::snprintf(error, error_len, "%s", failure.what());
+  } catch (...) {
+    if (error_len) std::snprintf(error, error_len, "could not build direct prefix attention");
+  }
+  return 1;
 }
 #endif
 #endif

@@ -158,11 +158,17 @@ The `resident-kv,completion-test-probe` build also supports a private Native
 reader experiment. It seals one eager Attention v25 plan with separate FP16
 K/V, FP32 query and result, and a Uint8-to-Bool visibility cut. The pair's
 committed cursor supplies the three Slice ends. The callback imports only
-committed views of the original buffers, applies the audited Casts, and
-returns private output bytes after joining its GPU stream. It borrows an
+committed views of the original buffers. It replaces the private K/V Casts
+with register-local widening in a single strided Metal attention primitive;
+the primitive binds the exact FP16 views, does not request contiguous inputs,
+and accumulates in FP32 with the audited scale and grouped head mapping.
+Canonical Uint8 visibility has Bool semantics, including all-masked zero.
+The callback returns private bytes only after joining its GPU stream and borrows an
 otherwise empty Native context for the funded Step arena. A lost receipt
 quarantines the views and allocator loans rather than publishing output.
-This is not v2, ordinary plugin admission, or decoder scheduling.
+The differential covers finite inputs on the sealed eager profile, not IEEE
+exceptional inputs, long-context throughput, v2, ordinary plugin admission,
+or decoder scheduling.
 
 Eligible BF16 INT4/INT8 prefill matmuls (block size 32/64/128, at least 32 rows)
 use stock MLX's FP16 compute path by default. Set

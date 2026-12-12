@@ -1,14 +1,13 @@
 //! Test-only transport for a sealed pair. No ordinary Device tensor tokens.
 use super::{Pair, nxrt_mlx_onnx_read_release};
 use crate::{
-    engine::TranslationContext,
     mlx::{Array, Stream, VectorArray},
     resident_value,
     runtime::{quarantine_scoped_owned_reader, with_live_plan, with_scoped_owned_reader},
     sys::{mlx, ort},
 };
 use std::{
-    ffi::c_void,
+    ffi::{CStr, c_char, c_void},
     mem::ManuallyDrop,
     num::NonZeroI32,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -18,6 +17,17 @@ use std::{
 unsafe extern "C" {
     fn nxrt_mlx_fp16_prefix_acquire_current(pair: *mut c_void, out: *mut *mut c_void) -> i32;
     fn nxrt_mlx_fp16_prefix_can_seal(pair: *mut c_void) -> bool;
+    fn nxrt_mlx_fp16_prefix_attention(
+        output: *mut mlx::mlx_array,
+        query: mlx::mlx_array,
+        key: mlx::mlx_array,
+        value: mlx::mlx_array,
+        mask: mlx::mlx_array,
+        scale: f32,
+        stream: mlx::mlx_stream,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> i32;
 }
 
 pub(super) struct ReaderSeal {
@@ -47,7 +57,14 @@ unsafe extern "C" fn nxrt_mlx_probe_seal_owned_prefix_v1(
         else {
             return 0;
         };
-        if pair.geometry != [profile.heads, profile.capacity, profile.width] {
+        let scale = f32::from_bits(profile.scale_bits);
+        if pair.geometry != [profile.heads, profile.capacity, profile.width]
+            || profile.width > 256
+            || !profile.width.is_multiple_of(32)
+            || profile.query_heads > (i32::MAX / 32) as usize
+            || !scale.is_finite()
+            || scale <= 0.0
+        {
             return 0;
         }
         pair.owned_reader = Some(ReaderSeal {
@@ -110,7 +127,7 @@ unsafe extern "C" fn nxrt_mlx_probe_read_owned_prefix_v1(
     }
     let mut flight = None;
     let result = catch_unwind(AssertUnwindSafe(|| unsafe {
-        with_scoped_owned_reader(info, context, |plan, api, resources| {
+        with_scoped_owned_reader(info, context, |plan| {
             let profile = plan
                 .owned_reader_profile
                 .ok_or("reader seal is no longer live")?;
@@ -175,30 +192,27 @@ unsafe extern "C" fn nxrt_mlx_probe_read_owned_prefix_v1(
                 ),
             ];
             let stream = Stream::new_gpu();
-            let nodes = plan.nodes.clone();
-            let attention = nodes.last().ok_or("missing sealed Attention")?;
-            let mut ctx =
-                TranslationContext::new(plan, api, ptr::null_mut(), stream.as_raw(), resources);
-            ctx.seed(attention.inputs[0].name.clone(), inputs[3].as_raw());
-            for node in &nodes {
-                if node.op_type == "Slice" {
-                    let slot = node.inputs[0].ctx_index;
-                    let index = [profile.key, profile.value, profile.mask]
-                        .iter()
-                        .position(|&port| port == slot)
-                        .ok_or("sealed Slice port is not a committed input")?;
-                    ctx.seed(node.outputs[0].name.clone(), inputs[index].as_raw());
-                } else {
-                    crate::registry::translate_sealed_reader_node(&mut ctx, node)?;
-                }
+            let mut output = Array::new();
+            let mut error = [0; 512];
+            if nxrt_mlx_fp16_prefix_attention(
+                output.as_mut_ptr(),
+                inputs[3].as_raw(),
+                inputs[0].as_raw(),
+                inputs[1].as_raw(),
+                inputs[2].as_raw(),
+                f32::from_bits(profile.scale_bits),
+                stream.as_raw(),
+                error.as_mut_ptr(),
+                error.len(),
+            ) != 0
+            {
+                return Err(format!(
+                    "direct resident prefix attention rejected the sealed inputs: {}",
+                    CStr::from_ptr(error.as_ptr()).to_string_lossy()
+                ));
             }
-            let output = ctx
-                .env_get(&attention.outputs[0].name)
-                .ok_or("missing sealed output")?;
-            let output = ctx.contiguous(output)?;
             let mut result = VectorArray::new();
-            result.append(output);
-            drop(ctx);
+            result.append(output.as_raw());
             flight = Some(Flight {
                 result,
                 stream,

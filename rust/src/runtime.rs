@@ -186,7 +186,7 @@ unsafe fn live_plan_owner<'a>(
 pub(crate) unsafe fn with_scoped_owned_reader<R>(
     info: *const ort::OrtNodeComputeInfo,
     context: *mut ort::OrtKernelContext,
-    run: impl FnOnce(&mut Plan, *const ort::OrtApi, &crate::resources::OperationResources) -> Result<R, String>,
+    run: impl FnOnce(&Plan) -> Result<R, String>,
 ) -> Result<R, String> {
     let owner = unsafe { live_plan_owner(info) }?;
     let _gate = owner.run_gate.enter()?;
@@ -194,8 +194,8 @@ pub(crate) unsafe fn with_scoped_owned_reader<R>(
     if !resources.has_native_scopes() {
         return Err("owned prefix reader requires a funded Native Step arena".into());
     }
-    let mut plan = owner.plan.try_lock().map_err(|_| "MLX owned prefix reader plan is busy or poisoned")?;
-    resources.with_scope(crate::resources::Class::Step, || run(&mut plan, owner.ort_api, &resources))
+    let plan = owner.plan.try_lock().map_err(|_| "MLX owned prefix reader plan is busy or poisoned")?;
+    resources.with_scope(crate::resources::Class::Step, || run(&plan))
 }
 
 #[cfg(all(feature = "completion-test-probe", feature = "resident-kv", nxrt_resources))]

@@ -537,7 +537,7 @@ fn attr_int(n: &NodeDesc, name: &str, default: i64) -> i64 {
     n.ints.get(name).copied().unwrap_or(default)
 }
 
-fn attr_scale(n: &NodeDesc, hd: i32) -> f32 {
+pub(crate) fn attr_scale(n: &NodeDesc, hd: i32) -> f32 {
     match n.floats.get("scale") {
         Some(&s) if s != 0.0 => s,
         _ => 1.0 / (hd as f32).sqrt(),

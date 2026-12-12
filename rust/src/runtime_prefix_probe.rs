@@ -50,6 +50,7 @@ pub(crate) struct OwnedReaderProfile {
     pub(crate) capacity: usize,
     pub(crate) width: usize,
     pub(crate) query_heads: usize,
+    pub(crate) scale_bits: u32,
 }
 
 pub(crate) fn prove(
@@ -193,6 +194,7 @@ fn prove_profile(
         capacity,
         width: *width,
         query_heads: *query_heads,
+        scale_bits: crate::ops::attention::attr_scale(node, i32::try_from(*width).ok()?).to_bits(),
     })
 }
 
