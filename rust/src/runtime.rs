@@ -56,10 +56,14 @@ pub(crate) unsafe fn compile(
         for index in 0..count {
             let graph = *graphs.add(index);
             let fused_node = *fused_nodes.add(index);
-            match plan_builder::build_plan(api, graph, fused_node, host.has_immutable_source_api())
-            {
-                Ok(mut plan) => {
-                    options.apply(&mut plan);
+            match plan_builder::build_plan(
+                api,
+                graph,
+                fused_node,
+                host.has_immutable_source_api(),
+                &options,
+            ) {
+                Ok(plan) => {
                     *node_compute_infos.add(index) = SubgraphComputeInfo::new(ort_api, host, plan)
                         as *mut ort::OrtNodeComputeInfo;
                 }
@@ -182,7 +186,11 @@ unsafe fn live_plan_owner<'a>(
     Ok(unsafe { &*info.cast::<SubgraphComputeInfo>() })
 }
 
-#[cfg(all(feature = "completion-test-probe", feature = "resident-kv", nxrt_resources))]
+#[cfg(all(
+    feature = "completion-test-probe",
+    feature = "resident-kv",
+    nxrt_resources
+))]
 pub(crate) unsafe fn with_scoped_owned_reader<R>(
     info: *const ort::OrtNodeComputeInfo,
     context: *mut ort::OrtKernelContext,
@@ -190,15 +198,23 @@ pub(crate) unsafe fn with_scoped_owned_reader<R>(
 ) -> Result<R, String> {
     let owner = unsafe { live_plan_owner(info) }?;
     let _gate = owner.run_gate.enter()?;
-    let resources = unsafe { crate::resources::OperationResources::from_context(&owner.host, context) }?;
+    let resources =
+        unsafe { crate::resources::OperationResources::from_context(&owner.host, context) }?;
     if !resources.has_native_scopes() {
         return Err("owned prefix reader requires a funded Native Step arena".into());
     }
-    let plan = owner.plan.try_lock().map_err(|_| "MLX owned prefix reader plan is busy or poisoned")?;
+    let plan = owner
+        .plan
+        .try_lock()
+        .map_err(|_| "MLX owned prefix reader plan is busy or poisoned")?;
     resources.with_scope(crate::resources::Class::Step, || run(&plan))
 }
 
-#[cfg(all(feature = "completion-test-probe", feature = "resident-kv", nxrt_resources))]
+#[cfg(all(
+    feature = "completion-test-probe",
+    feature = "resident-kv",
+    nxrt_resources
+))]
 pub(crate) unsafe fn quarantine_scoped_owned_reader(info: *const ort::OrtNodeComputeInfo) {
     if let Ok(owner) = unsafe { live_plan_owner(info) } {
         owner.run_gate.invalidate_completion();

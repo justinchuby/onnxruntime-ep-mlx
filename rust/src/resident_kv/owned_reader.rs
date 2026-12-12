@@ -17,6 +17,13 @@ use std::{
 unsafe extern "C" {
     fn nxrt_mlx_fp16_prefix_acquire_current(pair: *mut c_void, out: *mut *mut c_void) -> i32;
     fn nxrt_mlx_fp16_prefix_can_seal(pair: *mut c_void) -> bool;
+    fn nxrt_mlx_fp16_prefix_compare_last_row(
+        pair: *const c_void,
+        end: i32,
+        key: *const u8,
+        value: *const u8,
+        bytes: usize,
+    ) -> bool;
     fn nxrt_mlx_fp16_prefix_attention(
         output: *mut mlx::mlx_array,
         query: mlx::mlx_array,
@@ -33,6 +40,23 @@ unsafe extern "C" {
 pub(super) struct ReaderSeal {
     info: *const ort::OrtNodeComputeInfo,
     pub(super) pending: bool,
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn nxrt_mlx_probe_compare_joined_prefix_row_v1(
+    pair: *const c_void,
+    end: i32,
+    key: *const u8,
+    value: *const u8,
+    bytes: usize,
+) -> bool {
+    let Some(pair) = (unsafe { pair.cast::<Pair>().as_ref() }) else {
+        return false;
+    };
+    !pair.unavailable
+        && pair.thread == thread::current().id()
+        && pair.owned_reader.as_ref().is_some_and(|reader| !reader.pending)
+        && unsafe { nxrt_mlx_fp16_prefix_compare_last_row(pair.raw, end, key, value, bytes) }
 }
 
 #[unsafe(no_mangle)]

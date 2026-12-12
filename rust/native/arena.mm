@@ -9,6 +9,9 @@
 #include <vector>
 
 typedef void (*NXRTNativeRelease)(void*);
+#ifdef NXRT_MLX_RESIDENT_WRITE_TEST
+#define NXRTNativeFundingOwner NXRTProbeNativeFundingOwner
+#endif
 @interface NXRTNativeFundingOwner : NSObject {
  @private
   void* grant_;

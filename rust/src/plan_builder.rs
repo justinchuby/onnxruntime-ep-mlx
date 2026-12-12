@@ -34,6 +34,7 @@ pub(crate) unsafe fn build_plan(
     graph: *const ort::OrtGraph,
     fused_node: *const ort::OrtNode,
     immutable_sources: bool,
+    options: &crate::runtime::CompileOptions,
 ) -> Result<Plan, String> {
     let snapshot = unsafe { OrtGraphSnapshot::from_ort(api, graph)? };
     let ctx_inputs = unsafe { fused_boundary_indices(api, fused_node, true, &snapshot)? };
@@ -96,6 +97,7 @@ pub(crate) unsafe fn build_plan(
     {
         plan.regional = crate::regional::Schedule::build(&plan.nodes);
     }
+    options.apply(&mut plan);
     #[cfg(all(feature = "completion-test-probe", nxrt_resources))]
     {
         (plan.runtime_prefix_probe, plan.owned_reader_profile) =

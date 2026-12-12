@@ -74,12 +74,19 @@ fn allocations() -> &'static Mutex<BTreeMap<usize, Allocation>> {
     ALLOCATIONS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
+static DEVICE_TENSORS: OnceLock<bool> = OnceLock::new();
+
 pub(crate) fn enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
+    *DEVICE_TENSORS.get_or_init(|| {
         std::env::var_os("ONNXRUNTIME_EP_MLX_DEVICE_TENSORS")
             .is_some_and(|v| v != "0" && !v.is_empty())
     })
+}
+
+#[cfg(feature = "completion-test-probe")]
+#[unsafe(no_mangle)]
+extern "C" fn nxrt_mlx_probe_select_device_tensors_v1() -> bool {
+    DEVICE_TENSORS.set(true).is_ok()
 }
 
 pub(crate) unsafe fn memory_info(api: &ort::OrtApi) -> Result<*mut ort::OrtMemoryInfo, MlxError> {
