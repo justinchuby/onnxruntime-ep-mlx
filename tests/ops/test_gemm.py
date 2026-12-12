@@ -1,5 +1,11 @@
 """Gemm geometry, integer arithmetic and schema-version contracts."""
 
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
 import _schema_runtime as schema_runtime
 import numpy as np
 import onnx
@@ -90,3 +96,66 @@ def test_gemm29_integer_exact_oracle(dtype, case, eager,
     np.testing.assert_array_equal(actual, expected)
     assert actual.dtype == expected.dtype
     schema_runtime.assert_mlx_profile(session)
+
+
+@pytest.mark.parametrize("tracing", [False, True], ids=["untraced", "traced"])
+def test_widened_weight_gemms_keep_distinct_widths(tracing, tmp_path):
+    child = r"""
+import sys
+
+import numpy as np
+from onnx import TensorProto, helper, numpy_helper
+import onnxruntime as ort
+
+import _schema_runtime as runtime
+
+ort.register_execution_provider_library("MLXExecutionProvider", sys.argv[1])
+x = np.array([[1, 2, 3, 4]], np.float32)
+nodes, initializers, outputs = [], [], []
+expected = []
+for suffix, width in [("wide", 8), ("narrow", 4)]:
+    w, cast, y = (f"{name}_{suffix}" for name in ("w", "cast", "y"))
+    weights = np.arange(4 * width, dtype=np.float16).reshape(4, width)
+    initializers.append(numpy_helper.from_array(weights, w))
+    nodes.extend([
+        helper.make_node("Cast", [w], [cast], to=TensorProto.FLOAT),
+        helper.make_node("Gemm", ["x", cast], [y], name=y),
+    ])
+    outputs.append(helper.make_tensor_value_info(y, TensorProto.FLOAT, [1, width]))
+    expected.append(x @ weights.astype(np.float32))
+nodes.append(helper.make_node("Concat", [y.name for y in outputs], ["joined"], axis=1))
+expected.append(np.concatenate(expected, axis=1))
+outputs.append(helper.make_tensor_value_info("joined", TensorProto.FLOAT, expected[-1].shape))
+graph = helper.make_graph(nodes, "distinct_widened_weights", [
+    helper.make_tensor_value_info("x", TensorProto.FLOAT, x.shape),
+], outputs, initializer=initializers)
+model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 23)], ir_version=11)
+session = runtime.session(model.SerializeToString(), profile=sys.argv[2])
+for actual, oracle in zip(session.run(None, {"x": x}), expected, strict=True):
+    np.testing.assert_array_equal(actual, oracle)
+runtime.assert_mlx_profile(session)
+"""
+    trace = tmp_path / "gemm.json"
+    env = {**os.environ, "ONNXRUNTIME_EP_MLX_NO_COMPILE": "1"}
+    env.pop("ONNXRUNTIME_EP_MLX_TRACE", None)
+    env.pop("ONNXRUNTIME_EP_MLX_SIGNPOST", None)
+    if tracing:
+        env["ONNXRUNTIME_EP_MLX_TRACE"] = str(trace)
+    subprocess.run(
+        [sys.executable, "-c", child, os.environ["ONNXRUNTIME_MLX_EP_LIB"],
+         str(tmp_path / "gemm_profile")],
+        cwd=Path(__file__).parent, env=env, check=True, timeout=120,
+    )
+    if tracing:
+        events = json.loads(trace.read_text())
+        claims = [event["args"] for event in events if event["name"] == "mlx.getcapability"]
+        assert any(c["claimed"] == 5 and c["fused_subgraphs"] == 1 for c in claims)
+        projections = {
+            event["args"]["node"]
+            for event in events
+            if event["name"] == "Gemm" and event.get("args", {}).get("kernel_variant")
+            == "mlx_half_weight_gemv"
+        }
+        assert projections == {"y_wide", "y_narrow"}
+    else:
+        assert not trace.exists()

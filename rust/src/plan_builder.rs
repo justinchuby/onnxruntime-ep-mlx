@@ -658,9 +658,9 @@ fn build_graph(
             metadata.since_version,
             crate::registry::compile_shape_safety(&view),
         );
+        node.node_id = metadata.ort_node_id;
         let tracer = crate::trace::tracer();
         if tracer.is_enabled() {
-            node.node_id = metadata.ort_node_id;
             node.name = metadata.name.clone();
         }
         unsafe { collect_attributes(api, raw, &mut node) };
