@@ -181,6 +181,12 @@ short committed prefixes against eager full-capacity Scatter/Cast/Attention
 with a Bool mask, including sparse and all-false visibility. It does not load
 the model or exercise the full 4096-step horizon.
 
+The isolated Device replay also attests the exact Native opset-29 stage-zero
+reader. It resolves the original import through the embedded ONNX schema
+registry and requires Attention-25 with unbounded window defaults, the
+scale-only operator, and the same one-row geometry. The Host probe and
+ordinary semantic-state audit do not gain this admission.
+
 Eligible BF16 INT4/INT8 prefill matmuls (block size 32/64/128, at least 32 rows)
 use stock MLX's FP16 compute path by default. Set
 `ONNXRUNTIME_EP_MLX_BF16_QMM_FP16=0` to disable it.

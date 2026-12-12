@@ -21,7 +21,7 @@ crate-type = ["cdylib"]
 
 [features]
 # Fault injection is available only in explicitly built integration fixtures.
-completion-test-probe = []
+completion-test-probe = ["dep:onnx-std"]
 resident-kv = []
 
 [dependencies]
@@ -41,6 +41,7 @@ serde_json = "1"
 image = { version = "0.25", default-features = false, features = ["bmp", "jpeg", "png", "pnm", "tiff", "webp"] }
 jpeg2k = { version = "0.10", default-features = true }
 onnx-runtime-ir = { git = "https://github.com/justinchuby/onnx-genai", rev = "1ed4b9347ca25551cc64cfec9cf5b7b61cd7e3a2" }
+onnx-std = { git = "https://github.com/justinchuby/onnx-genai", rev = "1ed4b9347ca25551cc64cfec9cf5b7b61cd7e3a2", optional = true }
 
 # Pure-Rust Chrome/Perfetto tracer, from crates.io. `default-features = false`
 # drops the `perfetto` (prost) feature — we export Chrome Trace JSON only.

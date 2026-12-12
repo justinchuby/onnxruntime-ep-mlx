@@ -30,6 +30,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "base64"
+version = "0.22.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
+
+[[package]]
 name = "beef"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -447,6 +453,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "memmap2"
+version = "0.9.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "miette"
 version = "7.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -547,6 +562,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "onnx-runtime-loader"
+version = "0.1.0-dev.6"
+source = "git+https://github.com/justinchuby/onnx-genai?rev=1ed4b9347ca25551cc64cfec9cf5b7b61cd7e3a2#1ed4b9347ca25551cc64cfec9cf5b7b61cd7e3a2"
+dependencies = [
+ "memmap2",
+ "onnx-runtime-ir",
+ "onnx-runtime-memory-api",
+ "onnx-runtime-shape-inference",
+ "onnx-runtime-tracer 0.1.0-dev.6 (git+https://github.com/justinchuby/onnx-genai?rev=1ed4b9347ca25551cc64cfec9cf5b7b61cd7e3a2)",
+ "prost",
+ "prost-reflect",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "onnx-runtime-memory-api"
+version = "0.1.0-dev.6"
+source = "git+https://github.com/justinchuby/onnx-genai?rev=1ed4b9347ca25551cc64cfec9cf5b7b61cd7e3a2#1ed4b9347ca25551cc64cfec9cf5b7b61cd7e3a2"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "onnx-runtime-shape-inference"
+version = "0.1.0-dev.6"
+source = "git+https://github.com/justinchuby/onnx-genai?rev=1ed4b9347ca25551cc64cfec9cf5b7b61cd7e3a2#1ed4b9347ca25551cc64cfec9cf5b7b61cd7e3a2"
+dependencies = [
+ "half",
+ "onnx-runtime-ir",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "onnx-runtime-tracer"
 version = "0.1.0-dev.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -556,6 +607,34 @@ dependencies = [
  "serde",
  "serde_json",
  "windows-sys",
+]
+
+[[package]]
+name = "onnx-runtime-tracer"
+version = "0.1.0-dev.6"
+source = "git+https://github.com/justinchuby/onnx-genai?rev=1ed4b9347ca25551cc64cfec9cf5b7b61cd7e3a2#1ed4b9347ca25551cc64cfec9cf5b7b61cd7e3a2"
+dependencies = [
+ "libc",
+ "prost",
+ "serde",
+ "serde_json",
+ "windows-sys",
+]
+
+[[package]]
+name = "onnx-std"
+version = "0.1.0-dev.6"
+source = "git+https://github.com/justinchuby/onnx-genai?rev=1ed4b9347ca25551cc64cfec9cf5b7b61cd7e3a2#1ed4b9347ca25551cc64cfec9cf5b7b61cd7e3a2"
+dependencies = [
+ "onnx-runtime-ir",
+ "onnx-runtime-loader",
+ "onnx-runtime-shape-inference",
+ "prost",
+ "prost-reflect",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -570,7 +649,8 @@ dependencies = [
  "libc",
  "log",
  "onnx-runtime-ir",
- "onnx-runtime-tracer",
+ "onnx-runtime-tracer 0.1.0-dev.6 (registry+https://github.com/rust-lang/crates.io-index)",
+ "onnx-std",
  "serde_json",
  "sha2",
 ]
@@ -597,6 +677,15 @@ checksum = "92682cb92e7b01e2c020cf8ec12f3374558924bb24621df1112d8a7c93d419ef"
 dependencies = [
  "cc",
  "libc",
+]
+
+[[package]]
+name = "ordered-float"
+version = "2.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68f19d67e5a2795c94e73e0bb1cc1a7edeb2e28efd39e2e1c9b7a40c1108b11c"
+dependencies = [
+ "num-traits",
 ]
 
 [[package]]
@@ -700,11 +789,14 @@ version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7b5edd582b62f5cde844716e66d92565d7faf7ab1445c8cebce6e00fba83ddb2"
 dependencies = [
+ "base64",
  "logos",
  "miette",
  "once_cell",
  "prost",
  "prost-types",
+ "serde",
+ "serde-value",
 ]
 
 [[package]]
@@ -819,6 +911,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "ryu"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
+
+[[package]]
 name = "serde"
 version = "1.0.229"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -826,6 +924,16 @@ checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
 dependencies = [
  "serde_core",
  "serde_derive",
+]
+
+[[package]]
+name = "serde-value"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f3a1a3341211875ef120e117ea7fd5228530ae7e7036a779fdc9117be6b3282c"
+dependencies = [
+ "ordered-float",
+ "serde",
 ]
 
 [[package]]
@@ -861,6 +969,19 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
+]
+
+[[package]]
+name = "serde_yaml"
+version = "0.9.34+deprecated"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a8b1a1a2ebf674015cc02edccce75287f1a0130d394307b36743c2f5d504b47"
+dependencies = [
+ "indexmap",
+ "itoa",
+ "ryu",
+ "serde",
+ "unsafe-libyaml",
 ]
 
 [[package]]
@@ -1014,6 +1135,12 @@ name = "unicode-width"
 version = "0.1.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7dd6e30e90baa6f72411720665d41d89b9a3d039dc45b8faea1ddd07f617f6af"
+
+[[package]]
+name = "unsafe-libyaml"
+version = "0.2.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
 
 [[package]]
 name = "version_check"

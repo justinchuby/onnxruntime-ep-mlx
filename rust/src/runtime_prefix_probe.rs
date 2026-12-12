@@ -5,7 +5,39 @@ use crate::ops::attention::{prefix_attention_header, prefix_plain_node};
 use crate::ort_graph::{DimensionMetadata as Dim, OrtGraphSnapshot};
 use crate::sys::ort::{self, ONNXTensorElementDataType as DType};
 use onnx_runtime_ir::DataType;
+use onnx_std::schema::{AttributeDefault, SchemaRegistry};
 use std::collections::HashSet;
+use std::sync::OnceLock;
+
+fn audited_attention_revision(node: &NodeDesc, visibility: DataType) -> Option<i32> {
+    if node.since_version == 25 {
+        return Some(25);
+    }
+    // Native reports the imported opset, not the resolved operator revision.
+    // Limit this extra lookup to the Device-only real-stage control.
+    if node.since_version != 29
+        || visibility != DataType::Uint8
+        || !node.ints.is_empty()
+        || node.floats.len() != 1
+        || node.floats.get("scale") != Some(&0.0625)
+    {
+        return None;
+    }
+    static SCHEMAS: OnceLock<SchemaRegistry> = OnceLock::new();
+    let schema = SCHEMAS.get_or_init(SchemaRegistry::builtins).lookup(
+        &node.op_type,
+        &node.domain,
+        u64::try_from(node.since_version).ok()?,
+    )?;
+    let unbounded = |name| {
+        schema
+            .attributes
+            .iter()
+            .any(|attr| attr.name == name && attr.default == Some(AttributeDefault::Int(-1)))
+    };
+    (schema.since_version == 25 && unbounded("left_window_size") && unbounded("right_window_size"))
+        .then_some(25)
+}
 
 fn literal(input: &TensorRef, expected: i64) -> bool {
     input.is_constant_initializer()
@@ -78,7 +110,10 @@ fn prove_profile(
     {
         return None;
     }
-    let node = scope.iter().find(|node| prefix_attention_header(node))?;
+    let node = scope.iter().find(|node| {
+        audited_attention_revision(node, visibility)
+            .is_some_and(|revision| prefix_attention_header(node, revision))
+    })?;
     let [query, key, value, mask] = node.inputs.as_slice() else {
         return None;
     };
@@ -184,6 +219,9 @@ fn prove_profile(
     let [key, value, mask] = ports;
     let (_, end) = end_port?;
     let (heads, capacity) = geometry?;
+    if node.since_version == 29 && (heads, capacity, *width, *query_heads) != (2, 4096, 256, 16) {
+        return None;
+    }
     (!data_slots.contains(&end)).then_some(OwnedReaderProfile {
         key,
         value,

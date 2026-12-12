@@ -1940,7 +1940,7 @@ pub(crate) fn audited_prefix_attention(node: &NodeDesc, scope: &[NodeDesc]) -> b
         ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL as BOOL,
         ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT as FLOAT,
     };
-    if scope.len() != 4 || !prefix_attention_header(node) {
+    if scope.len() != 4 || !prefix_attention_header(node, node.since_version) {
         return false;
     }
     // The tested lowering uses independent out-of-place Casts into FP32 SDPA.
@@ -1988,10 +1988,10 @@ pub(crate) fn prefix_plain_node(node: &NodeDesc) -> bool {
     any(feature = "completion-test-probe", feature = "resident-kv"),
     any(nxrt_resources, test)
 ))]
-pub(crate) fn prefix_attention_header(node: &NodeDesc) -> bool {
+pub(crate) fn prefix_attention_header(node: &NodeDesc, schema_revision: i32) -> bool {
     use ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT as FLOAT;
     !(node.op_type != "Attention"
-        || node.since_version != 25
+        || schema_revision != 25
         || !matches!(
             node.compile_shape_safety,
             CompileShapeSafety::EagerOnly { .. }
