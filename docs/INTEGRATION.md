@@ -62,6 +62,13 @@ or a subset does not match. Only the final consumer output is read to Host as
 a test oracle. The table is absent from ordinary builds and does not advertise
 graph admission.
 
+The separate `nxrt_mlx_onnx_resident_append_fixture_v1` table takes two
+completed update-only outputs. It preflights both dedicated owners and
+interval lists before enqueuing one command. The receipt covers both
+allocation generations and exact write sets. Neither owner can mint a read
+lease while the command is pending. If completion is unproven, both owners
+and both sources remain pinned and the owners cannot be reused.
+
 ## Large-decoder partition metadata
 
 The EP infers residual layer boundaries from graph topology for decoders of

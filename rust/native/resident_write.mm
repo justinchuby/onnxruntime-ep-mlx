@@ -3,6 +3,7 @@
 #include "resident_write.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <limits>
 #include <span>
@@ -14,7 +15,6 @@
 #ifdef NXRT_MLX_RESIDENT_WRITE_TEST
 #include <mlx/mlx.h>
 #include <mlx/c/array.h>
-#include <array>
 #include <cstdio>
 #include <cstring>
 #include <optional>
@@ -64,16 +64,19 @@ class ResidentAllocation {
 
 class WriteReceipt {
  public:
-  struct Pins {
+  struct Write {
     std::shared_ptr<ResidentAllocation> target;
     mx::array source;
+    WriteScope scope;
+    WriteSet intervals;
+  };
+  struct Pins {
+    std::vector<Write> writes;
     id<MTLCommandBuffer> command;
   };
 
-  WriteReceipt(const std::shared_ptr<ResidentAllocation>& target, const mx::array& source,
-               id<MTLCommandBuffer> command, WriteScope scope, WriteSet intervals)
-      : pins_(std::make_unique<Pins>(Pins{target, source, command})), scope_(scope),
-        intervals_(std::move(intervals)) {}
+  WriteReceipt(std::vector<Write> writes, id<MTLCommandBuffer> command)
+      : pins_(std::make_unique<Pins>(Pins{std::move(writes), command})) {}
 
   ~WriteReceipt() {
     if (maybe_enqueued_ && !completed_) {
@@ -84,8 +87,6 @@ class WriteReceipt {
   }
 
   std::unique_ptr<Pins> pins_;
-  const WriteScope scope_;
-  const WriteSet intervals_;
   bool maybe_enqueued_ = false;
   bool completed_ = false;
 };
@@ -109,76 +110,102 @@ std::shared_ptr<ResidentAllocation> allocate_resident(size_t bytes) {
   return target;
 }
 
-static Submission submit_write_set(const std::shared_ptr<ResidentAllocation>& target,
-                                    const mx::array& source,
-                                    std::span<const WriteInterval> intervals) noexcept {
+struct WriteRequest {
+  const std::shared_ptr<ResidentAllocation>& target;
+  const mx::array& source;
+  std::span<const WriteInterval> intervals;
+};
+
+static Submission submit_writes(std::span<const WriteRequest> requests) noexcept {
   const auto reject = [](const char* error) {
     return Submission{SubmitStatus::not_submitted, nullptr, error};
   };
-  if (!target || target->thread != std::this_thread::get_id()) {
-    return reject("use a dedicated MLX resident allocation on its owning thread");
-  }
-  if (target->unavailable || target->next_submission == max_id) {
-    return reject("resident owner has an unproven write or exhausted submission IDs; use a fresh owner");
-  }
+  if (requests.empty()) return reject("bind at least one resident write");
+  for (const auto& [target, source, intervals] : requests) {
+    if (!target || target->thread != std::this_thread::get_id()) {
+      return reject("use a dedicated MLX resident allocation on its owning thread");
+    }
+    if (target->unavailable || target->next_submission == max_id) {
+      return reject("resident owner has an unproven write or exhausted submission IDs; use a fresh owner");
+    }
 #ifdef NXRT_MLX_RESIDENT_WRITE_TEST
-  if (target->readers.load() != 0) {
-    return reject("resident owner has a live read lease; finish reading before writing");
-  }
+    if (target->readers.load() != 0) {
+      return reject("resident owner has a live read lease; finish reading before writing");
+    }
 #endif
+  }
+  const auto& first = requests.front().target;
   @autoreleasepool {
     std::shared_ptr<WriteReceipt> receipt;
     @try {
       try {
-        if (!source.is_available() || !source.flags().row_contiguous ||
-            !source.data_shared_ptr() || source.data_size() != source.size()) {
-          return reject("supply an already-completed dense result from the MLX Metal producer");
-        }
-        const size_t bytes = source.nbytes();
-        const auto offset = source.offset();
-        if (offset < 0 || offset % blit_alignment || !bytes || intervals.empty()) {
-          return reject("bind a nonempty, four-byte-aligned write within the resident extent");
-        }
-        size_t source_end = 0, target_end = 0;
-        for (const auto& interval : intervals) {
-          if (interval.source != source_end || interval.bytes == 0 ||
-              interval.bytes > bytes - source_end || interval.bytes % blit_alignment ||
-              interval.start < target_end || interval.start % blit_alignment ||
-              interval.start > target->buffer.length ||
-              interval.bytes > target->buffer.length - interval.start) {
-            return reject("require ordered nonoverlapping aligned writes with in-bounds source and target");
+        std::vector<WriteReceipt::Write> writes;
+        writes.reserve(requests.size());
+        for (const auto& [target, source, intervals] : requests) {
+          if (target->queue.device != first->queue.device ||
+              std::any_of(writes.begin(), writes.end(),
+                          [&](const auto& w) { return w.target == target; })) {
+            return reject("use distinct resident owners on the same Metal device");
           }
-          source_end += interval.bytes;
-          target_end = interval.start + interval.bytes;
+          if (!source.is_available() || !source.flags().row_contiguous ||
+              !source.data_shared_ptr() || source.data_size() != source.size()) {
+            return reject("supply an already-completed dense result from the MLX Metal producer");
+          }
+          const size_t bytes = source.nbytes();
+          const auto offset = source.offset();
+          if (offset < 0 || offset % blit_alignment || !bytes || intervals.empty()) {
+            return reject("bind a nonempty, four-byte-aligned write within the resident extent");
+          }
+          size_t source_end = 0, target_end = 0;
+          for (const auto& interval : intervals) {
+            if (interval.source != source_end || interval.bytes == 0 ||
+                interval.bytes > bytes - source_end || interval.bytes % blit_alignment ||
+                interval.start < target_end || interval.start % blit_alignment ||
+                interval.start > target->buffer.length ||
+                interval.bytes > target->buffer.length - interval.start) {
+              return reject("require ordered nonoverlapping aligned writes with in-bounds source and target");
+            }
+            source_end += interval.bytes;
+            target_end = interval.start + interval.bytes;
+          }
+          if (source_end != bytes) return reject("write set must cover exactly the dense producer output");
+          const size_t source_start = static_cast<size_t>(offset);
+          const size_t source_extent = source.buffer_size();
+          auto input = (__bridge id<MTLBuffer>)source.buffer().ptr();
+          if (!input || input.device != first->queue.device ||
+              std::any_of(requests.begin(), requests.end(),
+                          [&](const auto& r) { return input == r.target->buffer; }) ||
+              source_start > source_extent || bytes > source_extent - source_start ||
+              source_start > input.length || bytes > input.length - source_start) {
+            return reject("source must be independent Metal storage on the resident owner's device");
+          }
+          writes.push_back({target, source,
+              WriteScope{target->generation_id, target->next_submission, intervals.front().start,
+                         intervals.size() == 1 ? target_end : intervals.front().start},
+              std::make_shared<const std::vector<WriteInterval>>(intervals.begin(), intervals.end())});
         }
-        if (source_end != bytes) return reject("write set must cover exactly the dense producer output");
-        const size_t source_start = static_cast<size_t>(offset);
-        const size_t source_extent = source.buffer_size();
-        auto input = (__bridge id<MTLBuffer>)source.buffer().ptr();
-        if (!input || input == target->buffer || input.device != target->queue.device ||
-            source_start > source_extent || bytes > source_extent - source_start ||
-            source_start > input.length || bytes > input.length - source_start) {
-          return reject("source must be independent Metal storage on the resident owner's device");
-        }
-        auto command = [target->queue commandBuffer];
+        auto command = [first->queue commandBuffer];
 #ifdef NXRT_MLX_RESIDENT_WRITE_TEST
-        if (target->gate) [command encodeWaitForEvent:target->gate value:1];
+        for (const auto& write : writes) {
+          if (write.target->gate) [command encodeWaitForEvent:write.target->gate value:1];
+        }
 #endif
         auto blit = [command blitCommandEncoder];
         if (!blit) return reject("could not encode a resident Metal blit; recreate the device owner");
-        for (const auto& interval : intervals) {
-          [blit copyFromBuffer:input sourceOffset:source_start + interval.source
-                      toBuffer:target->buffer destinationOffset:interval.start size:interval.bytes];
+        for (const auto& write : writes) {
+          auto input = (__bridge id<MTLBuffer>)write.source.buffer().ptr();
+          auto offset = static_cast<size_t>(write.source.offset());
+          for (const auto& interval : *write.intervals) {
+            [blit copyFromBuffer:input sourceOffset:offset + interval.source
+                        toBuffer:write.target->buffer destinationOffset:interval.start size:interval.bytes];
+          }
         }
         [blit endEncoding];
-        receipt = std::make_shared<WriteReceipt>(
-            target, source, command,
-            WriteScope{target->generation_id, target->next_submission,
-                       intervals.front().start,
-                       intervals.size() == 1 ? target_end : intervals.front().start},
-            std::make_shared<const std::vector<WriteInterval>>(intervals.begin(), intervals.end()));
-        ++target->next_submission;
-        target->unavailable = true;
+        receipt = std::make_shared<WriteReceipt>(std::move(writes), command);
+        for (const auto& write : receipt->pins_->writes) {
+          ++write.target->next_submission;
+          write.target->unavailable = true;
+        }
         receipt->maybe_enqueued_ = true;
         [command commit];
 #ifdef NXRT_MLX_RESIDENT_WRITE_TEST
@@ -201,17 +228,26 @@ static Submission submit_write_set(const std::shared_ptr<ResidentAllocation>& ta
   }
 }
 
+static Submission submit_write_set(const std::shared_ptr<ResidentAllocation>& target,
+                                    const mx::array& source,
+                                    std::span<const WriteInterval> intervals) noexcept {
+  const WriteRequest request{target, source, intervals};
+  return submit_writes(std::span(&request, 1));
+}
+
 Submission submit_resident_write(const std::shared_ptr<ResidentAllocation>& target,
                                  const mx::array& source, size_t start) noexcept {
   const WriteInterval interval{0, start, source.nbytes()};
   return submit_write_set(target, source, std::span(&interval, 1));
 }
 
-WriteScope resident_write_scope(const WriteReceipt& receipt) noexcept { return receipt.scope_; }
+WriteScope resident_write_scope(const WriteReceipt& receipt) noexcept {
+  return receipt.pins_->writes.front().scope;
+}
 
 WaitStatus wait_resident_write(WriteReceipt& receipt) noexcept {
   auto& pins = *receipt.pins_;
-  if (pins.target->thread != std::this_thread::get_id()) return WaitStatus::uncertain;
+  if (pins.writes.front().target->thread != std::this_thread::get_id()) return WaitStatus::uncertain;
   if (receipt.completed_) return WaitStatus::completed;
   @autoreleasepool {
     @try {
@@ -220,11 +256,13 @@ WaitStatus wait_resident_write(WriteReceipt& receipt) noexcept {
       [pins.command waitUntilCompleted];
       if (pins.command.status != MTLCommandBufferStatusCompleted) return WaitStatus::uncertain;
       receipt.completed_ = true;
-      pins.target->unavailable = false;
+      for (const auto& write : pins.writes) {
 #ifdef NXRT_MLX_RESIDENT_WRITE_TEST
-      pins.target->committed = receipt.scope_;
-      pins.target->committed_set = receipt.intervals_;
+        write.target->committed = write.scope;
+        write.target->committed_set = write.intervals;
 #endif
+        write.target->unavailable = false;
+      }
       return WaitStatus::completed;
     } @catch (NSException* exception) {
       (void)exception;
@@ -381,9 +419,51 @@ extern "C" int nxrt_mlx_onnx_write_submit_set(void* owner, mlx_array source,
 extern "C" size_t nxrt_mlx_onnx_write_set_scope(void* raw, uint64_t* allocation,
     uint64_t* submission, WriteInterval* out, size_t capacity) noexcept {
   const auto& receipt = **static_cast<ReceiptHandle*>(raw);
-  *allocation = receipt.scope_.allocation;
-  *submission = receipt.scope_.submission;
-  const auto& intervals = *receipt.intervals_;
+  const auto& write = receipt.pins_->writes.front();
+  *allocation = write.scope.allocation;
+  *submission = write.scope.submission;
+  const auto& intervals = *write.intervals;
+  if (capacity >= intervals.size()) std::copy(intervals.begin(), intervals.end(), out);
+  return intervals.size();
+}
+
+struct AppendInput {
+  void* owner;
+  const WriteInterval* intervals;
+  size_t count;
+};
+
+extern "C" int nxrt_mlx_onnx_append_submit(const AppendInput* inputs, mlx_array key,
+    mlx_array value, bool lose_commit, void** out) noexcept {
+  *out = nullptr;
+  if (!inputs[0].count || !inputs[1].count) return 0;
+  try {
+    const std::array requests{
+        WriteRequest{*static_cast<OwnerHandle*>(inputs[0].owner),
+                     *static_cast<const mx::array*>(key.ctx),
+                     {inputs[0].intervals, inputs[0].count}},
+        WriteRequest{*static_cast<OwnerHandle*>(inputs[1].owner),
+                     *static_cast<const mx::array*>(value.ctx),
+                     {inputs[1].intervals, inputs[1].count}}};
+    auto slot = std::make_unique<ReceiptHandle>();
+    lose_commit_result = lose_commit;
+    auto submission = submit_writes(requests);
+    lose_commit_result = false;
+    if (submission.status == SubmitStatus::not_submitted) return 0;
+    *slot = std::move(submission.receipt);
+    *out = slot.release();
+    return submission.status == SubmitStatus::submitted ? 1 : 2;
+  } catch (...) { return 0; }
+}
+
+extern "C" size_t nxrt_mlx_onnx_append_scope(void* raw, size_t index, uint64_t* allocation,
+    uint64_t* submission, WriteInterval* out, size_t capacity) noexcept {
+  const auto& writes = (**static_cast<ReceiptHandle*>(raw)).pins_->writes;
+  if (writes.size() != 2 || index >= writes.size()) return 0;
+  const auto& write = writes[index];
+  *allocation = write.scope.allocation;
+  *submission = write.scope.submission;
+  const auto& intervals = *write.intervals;
   if (capacity >= intervals.size()) std::copy(intervals.begin(), intervals.end(), out);
   return intervals.size();
 }

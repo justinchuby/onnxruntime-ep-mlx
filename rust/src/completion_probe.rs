@@ -191,6 +191,89 @@ extern "C" fn nxrt_mlx_onnx_interval_set_fixture_v1() -> *const c_void {
     std::ptr::from_ref(&API).cast()
 }
 
+#[repr(C)]
+struct AppendInput {
+    owner: *mut c_void,
+    intervals: *const WriteInterval,
+    count: usize,
+}
+
+unsafe extern "C" {
+    fn nxrt_mlx_onnx_append_submit(
+        inputs: *const AppendInput,
+        key: mlx::mlx_array,
+        value: mlx::mlx_array,
+        lose_commit: bool,
+        out: *mut *mut c_void,
+    ) -> i32;
+    fn nxrt_mlx_onnx_append_scope(
+        receipt: *mut c_void,
+        index: usize,
+        allocation: *mut u64,
+        submission: *mut u64,
+        intervals: *mut WriteInterval,
+        capacity: usize,
+    ) -> usize;
+}
+
+unsafe extern "C" fn append_compiled_updates(
+    inputs: *const AppendInput,
+    api: *const ort::OrtApi,
+    key: *const ort::OrtValue,
+    value: *const ort::OrtValue,
+    lose_commit: bool,
+    out: *mut *mut c_void,
+) -> i32 {
+    unsafe { out.write(std::ptr::null_mut()) };
+    match std::panic::catch_unwind(|| unsafe {
+        let key = crate::device::completed_fixture_output(&*api, key)?;
+        let value = crate::device::completed_fixture_output(&*api, value)?;
+        Ok::<_, String>(nxrt_mlx_onnx_append_submit(
+            inputs,
+            key.as_raw(),
+            value.as_raw(),
+            lose_commit,
+            out,
+        ))
+    }) {
+        Ok(Ok(status)) => status,
+        Ok(Err(error)) => {
+            log::error!("MLX resident append could not complete both update producers: {error}");
+            0
+        }
+        Err(_) => 2,
+    }
+}
+
+#[repr(C)]
+struct AppendApi {
+    submit: unsafe extern "C" fn(
+        *const AppendInput,
+        *const ort::OrtApi,
+        *const ort::OrtValue,
+        *const ort::OrtValue,
+        bool,
+        *mut *mut c_void,
+    ) -> i32,
+    scope: unsafe extern "C" fn(
+        *mut c_void,
+        usize,
+        *mut u64,
+        *mut u64,
+        *mut WriteInterval,
+        usize,
+    ) -> usize,
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn nxrt_mlx_onnx_resident_append_fixture_v1() -> *const c_void {
+    static API: AppendApi = AppendApi {
+        submit: append_compiled_updates,
+        scope: nxrt_mlx_onnx_append_scope,
+    };
+    std::ptr::from_ref(&API).cast()
+}
+
 #[test]
 fn compiled_gpu_result_blits_to_a_dedicated_resident_owner() {
     let mut error = [0; 256];
