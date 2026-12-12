@@ -95,14 +95,29 @@ pub(crate) unsafe fn build_plan(
     plan.general.enabled = crate::compiled::general_enabled(has_compile_barrier, &plan.nodes);
     plan.general.control_flow_specialization_enabled = has_control_flow;
     plan.general.boundary_shape_inputs = crate::compiled::boundary_shape_inputs(&plan.nodes);
-    if plan.requires_cpu_stream {
+    // The complete-body certificate covers retained Compute and functional
+    // eager fallback, not specialized execution with cross-Run caches.
+    #[cfg(all(
+        feature = "retained-kv-tail",
+        nxrt_resources,
+        not(feature = "compact-tail-test-probe")
+    ))]
+    let retained_eager_only = plan.canonical_tail.is_some() && !plan.requires_cpu_stream;
+    #[cfg(not(all(
+        feature = "retained-kv-tail",
+        nxrt_resources,
+        not(feature = "compact-tail-test-probe")
+    )))]
+    let retained_eager_only = false;
+    if plan.requires_cpu_stream || retained_eager_only {
         plan.compiled.enabled = false;
         plan.prefill.enabled = false;
         plan.general.enabled = false;
     }
     // Initial internal capture does not reinterpret whole-plan attention/KV
     // policies. Keep their established decode/prefill/eager routes unchanged.
-    if !plan.requires_cpu_stream
+    if !retained_eager_only
+        && !plan.requires_cpu_stream
         && !plan.native_attention_decode
         && !plan.dedicated_decode_stream
         && !plan.narrow_shared_kv

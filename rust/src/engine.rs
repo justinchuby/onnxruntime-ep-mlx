@@ -664,6 +664,11 @@ pub struct Plan {
 }
 
 impl Plan {
+    #[cfg(test)]
+    pub(crate) fn semantic_state(&self) -> (crate::registry::SemanticState, String) {
+        self.semantic_state_with_explicit_attention(None)
+    }
+
     /// Whether ctx input `index` is a GQA past K/V cache fed as a valid-prefix view.
     pub(crate) fn narrow_kv_past(&self, index: usize) -> bool {
         self.narrow_kv_inputs.contains(&index)
@@ -755,7 +760,10 @@ impl Plan {
     /// Cold declaration for this compiled plan. Reconstructible layout/weight
     /// caches do not change semantics; unaudited value-sensitive cross-Run modes do.
     #[cfg(any(nxrt_resources, test))]
-    pub(crate) fn semantic_state(&self) -> (crate::registry::SemanticState, String) {
+    pub(crate) fn semantic_state_with_explicit_attention(
+        &self,
+        explicit_attention: Option<usize>,
+    ) -> (crate::registry::SemanticState, String) {
         use crate::registry::SemanticState;
         if self.native_attention_decode
             || self.narrow_shared_kv
@@ -774,16 +782,24 @@ impl Plan {
         {
             return (SemanticState::Unknown, "MLX plan uses unaudited cross-Run attention/KV value caches; select a replay contract that owns their semantic state".into());
         }
-        fn walk_nodes(nodes: &[NodeDesc]) -> Option<String> {
-            for node in nodes {
+        let explicit_attention = explicit_attention.filter(|_| {
+            !self.compiled.enabled
+                && !self.prefill.enabled
+                && !self.general.enabled
+                && self.regional.is_none()
+        });
+        fn walk_nodes(nodes: &[NodeDesc], explicit_attention: Option<usize>) -> Option<String> {
+            for (index, node) in nodes.iter().enumerate() {
                 // Walk children even when the parent is conservatively Unknown,
                 // so a nested RNG never disappears behind a pure outer graph.
                 for body in &node.subgraphs {
-                    if let Some(cause) = walk_nodes(&body.nodes) {
+                    if let Some(cause) = walk_nodes(&body.nodes, None) {
                         return Some(cause);
                     }
                 }
-                if crate::registry::semantic_state(node) != SemanticState::Stateless {
+                if explicit_attention != Some(index)
+                    && crate::registry::semantic_state(node) != SemanticState::Stateless
+                {
                     return Some(format!(
                         "MLX lowering {}::{} at opset {} has no stateless semantic audit; keep an explicit semantic-state owner or reject replay",
                         node.domain, node.op_type, node.since_version
@@ -792,7 +808,7 @@ impl Plan {
             }
             None
         }
-        match walk_nodes(&self.nodes) {
+        match walk_nodes(&self.nodes, explicit_attention) {
             Some(cause) => (SemanticState::Unknown, cause),
             None => (SemanticState::Stateless, String::new()),
         }

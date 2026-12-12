@@ -34,6 +34,8 @@ mod canonical {
         inputs: Vec<(usize, String, u32, Vec<Dim>)>,
         outputs: Vec<(OutRef, Vec<Dim>)>,
         row: Dim,
+        #[cfg(all(feature = "retained-kv-tail", not(feature = "compact-tail-test-probe")))]
+        attention: usize,
     }
 
     fn extent(shape: &[Dim], row: Dim, rows: i32) -> Option<Vec<i32>> {
@@ -273,7 +275,16 @@ mod canonical {
                 inputs,
                 outputs,
                 row,
+                #[cfg(not(feature = "compact-tail-test-probe"))]
+                attention: attention.attention,
             })
+        }
+
+        /// Both eager and retained execution consume explicit Q/K/V/mask inputs
+        /// and publish only graph outputs. There is no Attention-owned past.
+        #[cfg(all(feature = "retained-kv-tail", not(feature = "compact-tail-test-probe")))]
+        pub(crate) fn explicit_attention(&self) -> usize {
+            self.attention
         }
 
         pub(super) fn check_inputs(

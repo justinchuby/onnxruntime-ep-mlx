@@ -116,8 +116,13 @@ the same draft symbol as positions. The boolean mask must compare a compile-owne
 enumeration of key slots with those positions, not consume caller mask values.
 Compute checks the exact geometry and contiguous positions before evaluation,
 retains the original registered K/V without copying, and stages results before
-publication. This does not advertise batch prefix equivalence, change the
-legacy Host tail query, or enable the route in the default build.
+publication. The clean opt-in image uses the same complete-body proof for
+semantic-state inventory: Attention has no implicit past or provider-owned
+state on the eager and retained routes. Only certified partitions in this clean
+opt-in run without specialized capture; other plans keep the ordinary
+conservative inventory. This does not
+advertise batch prefix equivalence, change the legacy Host tail query, or
+enable the route in the default build.
 
 ## Compilation and precision
 

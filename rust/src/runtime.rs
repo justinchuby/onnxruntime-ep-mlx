@@ -284,7 +284,23 @@ pub(crate) unsafe fn semantic_state(
     // other providers before interpreting our repr(C) owner following its base.
     let owner = unsafe { &*info.cast::<SubgraphComputeInfo>() };
     let plan = owner.plan.try_lock().map_err(|_| "MLX semantic query: compiled plan is busy or poisoned; query only after Compile and before execution".to_string())?;
-    Ok(plan.semantic_state())
+    #[cfg(all(
+        feature = "retained-kv-tail",
+        nxrt_resources,
+        not(feature = "compact-tail-test-probe")
+    ))]
+    let explicit_attention = owner
+        .canonical_tail
+        .as_ref()
+        .filter(|_| owner.split_attention.is_some())
+        .map(crate::host_tail_probe::CanonicalProof::explicit_attention);
+    #[cfg(not(all(
+        feature = "retained-kv-tail",
+        nxrt_resources,
+        not(feature = "compact-tail-test-probe")
+    )))]
+    let explicit_attention = None;
+    Ok(plan.semantic_state_with_explicit_attention(explicit_attention))
 }
 
 /// Cold Host write-range declaration for the live compiled partition.
