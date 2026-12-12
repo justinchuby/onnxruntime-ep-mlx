@@ -20,7 +20,7 @@ impl Binding {
         let [output] = node.outputs.as_slice() else {
             return None;
         };
-        let slot = node.scatter_slot.as_deref()?;
+        let slot = node.scatter_position()?;
         (matches!(node.domain.as_str(), "" | "ai.onnx")
             && node.op_type == "ScatterElements"
             && !crate::device::enabled()

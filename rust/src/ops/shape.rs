@@ -459,7 +459,7 @@ fn scatter_elements_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(),
                 | mlx::mlx_dtype__MLX_BFLOAT16
         )
         && !ctx.shapeless_compile()
-        && let Some(slot_ref) = n.scatter_slot.as_deref()
+        && let Some(slot_ref) = n.scatter_position()
         && crate::mlx::metal::is_gpu(ctx)?
     {
         let slot = ctx.resolve(slot_ref)?;
@@ -5087,7 +5087,9 @@ mod schema_contract_tests {
         ctx.bind(&output("slot"), slot);
         let mut scatter = node("ScatterElements", &["data", "indices", "updates"], 29);
         scatter.ints.insert("axis".into(), 1);
-        scatter.scatter_slot = Some(Box::new(reference("slot")));
+        scatter.scatter_slot = Some(Box::new(crate::engine::ScatterPosition::SingleRowHint(
+            reference("slot"),
+        )));
         scatter_elements_op(&mut ctx, &scatter).unwrap();
         assert_output(
             &mut ctx,

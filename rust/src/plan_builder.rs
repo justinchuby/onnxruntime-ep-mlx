@@ -11,9 +11,11 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Arc;
 
-use onnx_runtime_ir::{NodeId, ValueId};
+use onnx_runtime_ir::{DataType, Dim, Graph, NodeId, ValueId};
 
-use crate::engine::{ConstTensor, InitData, NodeDesc, OutRef, Plan, Src, SubgraphDesc, TensorRef};
+use crate::engine::{
+    ConstTensor, InitData, NodeDesc, OutRef, Plan, ScatterPosition, Src, SubgraphDesc, TensorRef,
+};
 use crate::host_bytes::HostBytes;
 use crate::ort_graph::{DimensionMetadata, OrtGraphSnapshot};
 use crate::registry::NodeView;
@@ -59,7 +61,7 @@ pub(crate) unsafe fn build_plan(
         immutable_sources,
     )?;
 
-    recognize_scatter_slots(&mut nodes);
+    recognize_scatter_slots(&mut nodes, &snapshot.ir, &snapshot.value_by_name);
     let has_control_flow = any_control_flow(&nodes);
     let has_compile_barrier = has_compile_barrier(&nodes);
     let mut plan = Plan::new(nodes);
@@ -99,7 +101,8 @@ pub(crate) unsafe fn build_plan(
     Ok(plan)
 }
 
-fn recognize_scatter_slots(nodes: &mut [NodeDesc]) {
+fn recognize_scatter_slots(nodes: &mut [NodeDesc], graph: &Graph, ids: &HashMap<String, ValueId>) {
+    let pairs = paired_full_bnsh_writes(nodes, graph, ids);
     // Unsqueeze changes the index layout, not its scalar value. Preserve a
     // direct Host source when Expand is fed by that common layout-only view.
     let unsqueezed: HashMap<_, _> = nodes
@@ -129,7 +132,11 @@ fn recognize_scatter_slots(nodes: &mut [NodeDesc]) {
             Some((node.outputs.first()?.name.clone(), input.clone()))
         })
         .collect();
-    for node in nodes {
+    for (index, node) in nodes.iter_mut().enumerate() {
+        if let Some(position) = pairs.get(&index) {
+            node.scatter_slot = Some(Box::new(ScatterPosition::PairedFullBnsh(position.clone())));
+            continue;
+        }
         if node.domain.is_empty()
             && node.op_type == "ScatterElements"
             && node
@@ -140,9 +147,147 @@ fn recognize_scatter_slots(nodes: &mut [NodeDesc]) {
             && indices.source == Src::Intermediate
             && let Some(slot) = expands.get(&indices.name)
         {
-            node.scatter_slot = Some(Box::new(slot.clone()));
+            node.scatter_slot = Some(Box::new(ScatterPosition::SingleRowHint(slot.clone())));
         }
     }
+}
+
+/// Prove paired writers, not their consumers or the safety of lending Host memory.
+/// The legacy scalar hint stays available, but must never serve as this proof.
+fn paired_full_bnsh_writes(
+    nodes: &[NodeDesc],
+    graph: &Graph,
+    ids: &HashMap<String, ValueId>,
+) -> HashMap<usize, TensorRef> {
+    if nodes
+        .iter()
+        .filter(|n| n.op_type == "ScatterElements")
+        .take(2)
+        .count()
+        < 2
+        || nodes.iter().any(|node| !node.subgraphs.is_empty())
+    {
+        return HashMap::new();
+    }
+    let producers: HashMap<_, _> = nodes
+        .iter()
+        .flat_map(|node| {
+            node.outputs
+                .iter()
+                .map(move |out| (out.name.as_str(), node))
+        })
+        .collect();
+    let producer = |value: &TensorRef, op: &str| {
+        let node = producers.get(value.name.as_str()).copied()?;
+        (value.source == Src::Intermediate && node.domain.is_empty() && node.op_type == op)
+            .then_some(node)
+    };
+    let prove = |node: &NodeDesc| {
+        let [history, indices, updates] = node.inputs.as_slice() else {
+            return None;
+        };
+        let [present] = node.outputs.as_slice() else {
+            return None;
+        };
+        if !node.domain.is_empty()
+            || node.op_type != "ScatterElements"
+            || !matches!(node.ints.get("axis"), Some(2 | -2))
+            || node.strings.contains_key("reduction")
+            || history.source != Src::CtxInput
+            || history.constant
+            || !present.external
+        {
+            return None;
+        }
+        let expand = producer(indices, "Expand")?;
+        let [index_view, update_shape] = expand.inputs.as_slice() else {
+            return None;
+        };
+        let shape = producer(update_shape, "Shape")?;
+        let [shape_input] = shape.inputs.as_slice() else {
+            return None;
+        };
+        if shape_input.name != updates.name || !shape.ints.is_empty() {
+            return None;
+        }
+        let unsqueeze = producer(index_view, "Unsqueeze")?;
+        let [position, axes] = unsqueeze.inputs.as_slice() else {
+            return None;
+        };
+        let literal = axes.init.as_ref()?;
+        if position.source != Src::CtxInput
+            || position.constant
+            || !axes.is_constant_initializer()
+            || literal.shape != [2]
+            || literal.dtype != ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+        {
+            return None;
+        }
+        let bytes: &[u8; 16] = (&***literal.owned.as_ref()?).try_into().ok()?;
+        let [a, b] = [0, 8].map(|i| i64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap()));
+        if !matches!((a, b), (1 | -3, 3 | -1) | (3 | -1, 1 | -3)) {
+            return None;
+        }
+
+        let past = *ids.get(&history.name)?;
+        let out = *ids.get(&present.name)?;
+        let update = *ids.get(&updates.name)?;
+        let pos = *ids.get(&position.name)?;
+        let writer = graph.value(out).producer?;
+        if graph.uses(past) != [(writer, 0)] || graph.outputs.contains(&past) {
+            return None;
+        }
+        let past = graph.value(past);
+        let update = graph.value(update);
+        let pos_meta = graph.value(pos);
+        if [past.dtype, update.dtype, graph.value(out).dtype] != [DataType::Float16; 3]
+            || !matches!(pos_meta.dtype, DataType::Int32 | DataType::Int64)
+        {
+            return None;
+        }
+        let hs = past.tensor_shape()?;
+        let us = update.tensor_shape()?;
+        let ps = pos_meta.tensor_shape()?;
+        if graph.value(out).tensor_shape()? != hs {
+            return None;
+        }
+        let (
+            [
+                Dim::Static(1),
+                Dim::Static(heads),
+                capacity,
+                Dim::Static(width),
+            ],
+            [Dim::Static(1), Dim::Static(uh), rows, Dim::Static(uw)],
+            [Dim::Static(1), pos_rows],
+        ) = (hs.as_slice(), us.as_slice(), ps.as_slice())
+        else {
+            return None;
+        };
+        (*heads > 0
+            && *width > 0
+            && *capacity != Dim::Static(0)
+            && *rows != Dim::Static(0)
+            && heads == uh
+            && width == uw
+            && rows == pos_rows)
+            .then(|| (pos, hs.clone(), position.clone()))
+    };
+    let mut groups = HashMap::<_, Vec<_>>::new();
+    for (index, node) in nodes.iter().enumerate() {
+        if let Some((pos, shape, position)) = prove(node) {
+            groups
+                .entry(pos)
+                .or_default()
+                .push((index, shape, position));
+        }
+    }
+    groups
+        .into_values()
+        .filter(|group| matches!(&group[..], [(_, a, _), (_, b, _)] if a == b))
+        .flatten()
+        .map(|(index, _, position)| (index, position))
+        .collect()
 }
 
 fn fence_live_shape_values(plan: &mut Plan) {
@@ -1212,6 +1357,144 @@ mod tests {
         assert!(!crate::compiled::decode_enabled(false, nodes));
         assert!(!crate::compiled::prefill_enabled(false, nodes));
         assert!(!crate::compiled::general_enabled(false, nodes));
+    }
+
+    #[test]
+    fn compiled_scatter_plan_distinguishes_paired_full_writes_from_scalar_hints() {
+        fn lower(
+            heads: usize,
+            axes: [i64; 2],
+            shape_source: &str,
+            extra_history_reader: bool,
+        ) -> Plan {
+            let mut graph = Graph::new();
+            let rows = Dim::Symbolic(graph.intern_symbol("draft"));
+            let fixed = |heads| vec![1.into(), Dim::Static(heads), 8.into(), 64.into()];
+            let draft = |heads| vec![1.into(), Dim::Static(heads), rows, 64.into()];
+            let specs = [
+                ("positions", DataType::Int64, vec![1.into(), rows]),
+                ("axes", DataType::Int64, vec![2.into()]),
+                (
+                    "view",
+                    DataType::Int64,
+                    vec![1.into(), 1.into(), rows, 1.into()],
+                ),
+                ("past_k", DataType::Float16, fixed(2)),
+                ("past_v", DataType::Float16, fixed(2)),
+                ("update_k", DataType::Float16, draft(2)),
+                ("update_v", DataType::Float16, draft(heads)),
+                ("present_k", DataType::Float16, fixed(2)),
+                ("present_v", DataType::Float16, fixed(2)),
+                ("shape_k", DataType::Int64, vec![4.into()]),
+                ("shape_v", DataType::Int64, vec![4.into()]),
+                ("indices_k", DataType::Int64, draft(2)),
+                ("indices_v", DataType::Int64, draft(heads)),
+                ("other", DataType::Float16, fixed(2)),
+            ];
+            let ids: HashMap<_, _> = specs
+                .into_iter()
+                .map(|(name, dtype, shape)| {
+                    (
+                        name.to_owned(),
+                        graph.create_named_value(name, dtype, shape),
+                    )
+                })
+                .collect();
+            let inputs = ["positions", "past_k", "past_v", "update_k", "update_v"];
+            for name in inputs {
+                graph.add_input(ids[name]);
+            }
+            for name in ["present_k", "present_v"] {
+                graph.add_output(ids[name]);
+            }
+            let mut ops = vec![
+                ("Unsqueeze", vec!["positions", "axes"], "view"),
+                ("Shape", vec!["update_k"], "shape_k"),
+                ("Shape", vec![shape_source], "shape_v"),
+                ("Expand", vec!["view", "shape_k"], "indices_k"),
+                ("Expand", vec!["view", "shape_v"], "indices_v"),
+                (
+                    "ScatterElements",
+                    vec!["past_k", "indices_k", "update_k"],
+                    "present_k",
+                ),
+                (
+                    "ScatterElements",
+                    vec!["past_v", "indices_v", "update_v"],
+                    "present_v",
+                ),
+            ];
+            if extra_history_reader {
+                ops.push(("Identity", vec!["past_v"], "other"));
+            }
+            let axes = InitData {
+                shape: vec![2],
+                dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+                count: 2,
+                data: ptr::null(),
+                owned: Some(Arc::new(
+                    axes.into_iter()
+                        .flat_map(i64::to_ne_bytes)
+                        .collect::<Vec<_>>()
+                        .into(),
+                )),
+            };
+            let mut nodes = Vec::new();
+            for (op, names, out) in ops {
+                graph.insert_node(Node::new(
+                    NodeId(0),
+                    op,
+                    names.iter().map(|name| Some(ids[*name])).collect(),
+                    vec![ids[out]],
+                ));
+                let mut n = test_node(op, &names, out);
+                for input in &mut n.inputs {
+                    if let Some(slot) = inputs.iter().position(|name| *name == input.name) {
+                        input.source = Src::CtxInput;
+                        input.ctx_index = slot;
+                    } else if input.name == "axes" {
+                        input.source = Src::Initializer;
+                        input.init = Some(axes.clone());
+                    }
+                }
+                if op == "ScatterElements" {
+                    n.ints.insert("axis".into(), 2);
+                    n.outputs[0].external = true;
+                }
+                nodes.push(n);
+            }
+            recognize_scatter_slots(&mut nodes, &graph, &ids);
+            Plan::new(nodes)
+        }
+        for (heads, axes, shape, reader, paired) in [
+            (2, [1, 3], "update_v", false, true),
+            (2, [-1, -3], "update_v", false, true),
+            (1, [1, 3], "update_v", false, false),
+            (2, [0, 3], "update_v", false, false),
+            (2, [1, 3], "update_k", false, false),
+            (2, [1, 3], "update_v", true, false),
+        ] {
+            let plan = lower(heads, axes, shape, reader);
+            for scatter in &plan.nodes[5..7] {
+                assert_eq!(
+                    matches!(
+                        scatter.scatter_slot.as_deref(),
+                        Some(ScatterPosition::PairedFullBnsh(_))
+                    ),
+                    paired
+                );
+                let mut positions = 0;
+                scatter.visit_runtime_dependencies(&mut |input| {
+                    if input.source == Src::CtxInput && input.ctx_index == 0 {
+                        positions += 1;
+                    }
+                });
+                assert_eq!(
+                    positions, 1,
+                    "preserve the existing scalar capture dependency"
+                );
+            }
+        }
     }
 
     #[test]

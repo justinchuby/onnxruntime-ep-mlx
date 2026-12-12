@@ -93,10 +93,14 @@ decode. It takes strided FP16 history and candidate K/V, FP32 queries, and a
 boolean visibility mask. It applies the mask and causal bounds before loading
 K/V, returns zero for fully masked rows, and produces only the FP32 attention
 output. It does not construct an updated KV buffer or cast the full history.
-No compiled partition uses this primitive yet. The EP does not advertise
-`nxrt_query_host_kv_tail_v1`; that requires proven partition topology, compact
-bound K/V writes, and synchronous completion or quarantine of provider-owned
-staging.
+The compiled plan distinguishes paired `ScatterElements` writers whose indices
+broadcast the same draft position input across every BNSH head and channel
+from ordinary single-row hints. The proof does not identify their attention
+consumers or change execution: both variants retain the existing full-output
+and single-row alias paths. The EP does not advertise
+`nxrt_query_host_kv_tail_v1`. That still requires proving the attention
+consumer topology, binding compact K/V outputs, and ensuring completion or
+quarantine of provider-owned staging.
 
 ## Compilation and precision
 

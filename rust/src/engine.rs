@@ -249,10 +249,32 @@ pub struct NodeDesc {
     pub(crate) qdq: Option<Box<crate::ops::qdq::QuantizedMatMul>>,
     pub(crate) lut4: Option<Box<crate::ops::lut4::LookupMatMul>>,
     pub(crate) packed_weight: Option<Box<crate::ops::packed::FusedWeight>>,
-    pub(crate) scatter_slot: Option<Box<TensorRef>>,
+    pub(crate) scatter_slot: Option<Box<ScatterPosition>>,
+}
+
+#[derive(Clone)]
+pub(crate) enum ScatterPosition {
+    SingleRowHint(TensorRef),
+    PairedFullBnsh(TensorRef),
+}
+
+impl ScatterPosition {
+    fn source_mut(&mut self) -> &mut TensorRef {
+        match self {
+            Self::SingleRowHint(source) | Self::PairedFullBnsh(source) => source,
+        }
+    }
 }
 
 impl NodeDesc {
+    pub(crate) fn scatter_position(&self) -> Option<&TensorRef> {
+        match self.scatter_slot.as_deref()? {
+            ScatterPosition::SingleRowHint(source) | ScatterPosition::PairedFullBnsh(source) => {
+                Some(source)
+            }
+        }
+    }
+
     /// Shapes that can be computed from ready integers without a device eval.
     pub(crate) fn host_shape_arithmetic(&self) -> bool {
         matches!(self.domain.as_str(), "" | "ai.onnx")
@@ -280,7 +302,7 @@ impl NodeDesc {
                 visit(input);
             }
         }
-        if let Some(slot) = self.scatter_slot.as_deref() {
+        if let Some(slot) = self.scatter_position() {
             visit(slot);
         }
         if let Some(pattern) = &self.packed_weight {
@@ -307,7 +329,7 @@ impl NodeDesc {
             }
         }
         if let Some(slot) = self.scatter_slot.as_deref_mut() {
-            visit(slot);
+            visit(slot.source_mut());
         }
         if let Some(pattern) = &mut self.packed_weight {
             pattern.visit_dependencies_mut(visit);
@@ -3472,7 +3494,7 @@ impl<'a> TranslationContext<'a> {
     /// Restore the delta in the parent using the original graph ports.
     pub(crate) fn record_region_scatter_row(&mut self, node: &NodeDesc) -> Result<(), MlxError> {
         let (Some(slot), Some(input), Some(output)) = (
-            node.scatter_slot.as_deref(),
+            node.scatter_position(),
             node.inputs.first(),
             node.outputs.first(),
         ) else {
