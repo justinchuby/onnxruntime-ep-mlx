@@ -601,6 +601,68 @@ fn fused_matmul_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), Mlx
     Ok(())
 }
 
+// Preserve the compact weight layout until each lane consumes its elements.
+// BF16 and F16 widen exactly to the FP32 operand required by the source Gemm.
+fn half_weight_gemv(
+    ctx: &mut TranslationContext,
+    node: &NodeDesc,
+) -> Result<Option<mlx::mlx_array>, MlxError> {
+    if node.ints.get("transA").copied().unwrap_or(0) != 0 || !crate::mlx::metal::is_gpu(ctx)? {
+        return Ok(None);
+    }
+    let Some(weight) = ctx.widened_gemm_weight(node.node_id) else {
+        return Ok(None);
+    };
+    let x = ctx.resolve(&node.inputs[0])?;
+    let mut shape = ctx.shape_of(x);
+    let Some(&k) = shape.last() else {
+        return Ok(None);
+    };
+    if k <= 0
+        || shape.len() < 2
+        || shape[..shape.len() - 1].iter().any(|&extent| extent != 1)
+        || ctx.dtype_of(x) != mlx::mlx_dtype__MLX_FLOAT32
+    {
+        return Ok(None);
+    }
+    let w = ctx.resolve(&weight)?;
+    if !matches!(
+        ctx.dtype_of(w),
+        mlx::mlx_dtype__MLX_FLOAT16 | mlx::mlx_dtype__MLX_BFLOAT16
+    ) {
+        return Ok(None);
+    }
+    let ws = ctx.shape_of(w);
+    let &[height, width] = ws.as_slice() else {
+        return Ok(None);
+    };
+    let transpose = node.ints.get("transB").copied().unwrap_or(0) != 0;
+    let (depth, n) = if transpose {
+        (width, height)
+    } else {
+        (height, width)
+    };
+    let Some(threads) = (n / 4 + i32::from(n % 4 != 0)).checked_mul(128) else {
+        return Ok(None);
+    };
+    if depth != k || n == 0 {
+        return Ok(None);
+    }
+    *shape.last_mut().expect("non-scalar activation") = n;
+    let output = crate::mlx::metal::Kernel {
+        name: c"mlx_half_weight_gemv",
+        source: include_str!("matmul/half_weight_gemv.metal"),
+        header: "",
+        templates: &[("K", k), ("N", n), ("TRANSPOSE", i32::from(transpose))],
+        shape: &shape,
+        dtype: mlx::mlx_dtype__MLX_FLOAT32,
+        grid: [threads, 1, 1],
+        group: [128, 1, 1],
+    }
+    .run(ctx, &[("x", x), ("w", w)])?;
+    Ok(Some(output))
+}
+
 fn gemm_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
     if integer_gemm_dtype(n.outputs[0].otype) {
         return integer_gemm_op(ctx, n);
@@ -609,6 +671,12 @@ fn gemm_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
         return Ok(());
     }
     if super::qdq::execute(ctx, n)? {
+        return Ok(());
+    }
+    if let Some(mm) = half_weight_gemv(ctx, n)? {
+        let y = gemm_epilogue(ctx, n, mm)?;
+        ctx.mark_fast("mlx_half_weight_gemv");
+        ctx.bind(&n.outputs[0], y);
         return Ok(());
     }
     let mut a = ctx.resolve(&n.inputs[0])?;
@@ -1271,6 +1339,67 @@ mod tests {
 mod schema_contract_tests {
     use super::*;
     use crate::ops::test_helpers::*;
+
+    #[test]
+    fn half_weight_gemv_keeps_cast_lazy_for_both_weight_layouts() {
+        use crate::mlx::{Array, VectorArray};
+        use crate::sys::ort;
+        crate::mlx::install_error_handler();
+        let stream = Stream::new_default_gpu();
+        for transpose in [false, true] {
+            let mut cast = node("Cast", &["w"], 29);
+            cast.outputs = vec![output("wide")];
+            cast.outputs[0].otype =
+                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+            let mut gemm = node("Gemm", &["x", "wide"], 29);
+            gemm.op_type = "Gemm".into();
+            gemm.ints.insert("transB".into(), i64::from(transpose));
+            gemm.node_id = 71;
+            let mut plan = Plan::new(vec![cast, gemm.clone()]);
+            let mut ctx = TranslationContext::new(
+                &mut plan,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                stream.as_raw(),
+                &crate::resources::OperationResources::UNMANAGED,
+            );
+            let x = [1.0_f32, -2.0, 3.0, -4.0, 5.0];
+            let w: Vec<_> = (0..15)
+                .map(|i| half::bf16::from_f32((i as i32 - 7) as f32))
+                .collect();
+            let ws = if transpose { [3, 5] } else { [5, 3] };
+            let input = ctx.keep(Array::from_data(
+                x.as_ptr().cast(),
+                &[1, 5],
+                mlx::mlx_dtype__MLX_FLOAT32,
+            ));
+            ctx.seed("x".into(), input);
+            let weights = ctx.keep(Array::from_data(
+                w.as_ptr().cast(),
+                &ws,
+                mlx::mlx_dtype__MLX_BFLOAT16,
+            ));
+            ctx.seed("w".into(), weights);
+            let result = half_weight_gemv(&mut ctx, &gemm).unwrap().unwrap();
+            let mut arrays = VectorArray::new();
+            arrays.append(result);
+            crate::mlx::eval(&arrays).unwrap();
+            let values =
+                unsafe { std::slice::from_raw_parts(mlx::mlx_array_data_float32(result), 3) };
+            let expected: Vec<f32> = (0..3)
+                .map(|j| {
+                    (0..5)
+                        .map(|i| x[i] * w[if transpose { j * 5 + i } else { i * 3 + j }].to_f32())
+                        .sum()
+                })
+                .collect();
+            assert_eq!(values, expected);
+            assert!(
+                ctx.env_get("wide").is_none(),
+                "the test never materializes the widened weight"
+            );
+        }
+    }
 
     #[test]
     fn integer_gemm29_exact_values_transposes_broadcast_and_empty_geometry() {

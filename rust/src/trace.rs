@@ -735,7 +735,7 @@ impl MlxTracer {
     /// write (new-rows-only, the shared-KV win) or a full copy, the bytes moved, and the copy
     /// wall time. Folds into the summary (`copy` phase + delta/full split); emits a
     /// `mlx.copyout_bytes` counter (JSON tracing only).
-    pub fn record_copyout(&self, delta: bool, bytes: u64, dur: Duration) {
+    pub fn record_copyout(&self, output: Option<&str>, delta: bool, bytes: u64, dur: Duration) {
         if !self.active() {
             return;
         }
@@ -756,10 +756,28 @@ impl MlxTracer {
             e.1 += 1;
         }
         if self.is_enabled() {
+            if let Some(output) = output {
+                self.ctx.instant(
+                    "mlx.output_copy",
+                    "ep.output",
+                    Some(
+                        Args::new()
+                            .with("output", output.to_owned())
+                            .with("delta", delta)
+                            .with("bytes", bytes)
+                            .with("copy_us", dur.as_secs_f64() * 1_000_000.0),
+                    ),
+                );
+            }
             self.push_counter(
                 "mlx.copyout_bytes",
                 if delta { "delta" } else { "full" },
                 bytes as f64,
+            );
+            self.push_counter(
+                "mlx.copyout_us",
+                if delta { "delta" } else { "full" },
+                dur.as_secs_f64() * 1_000_000.0,
             );
         }
     }

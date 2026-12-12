@@ -249,9 +249,25 @@ pub struct NodeDesc {
     pub(crate) qdq: Option<Box<crate::ops::qdq::QuantizedMatMul>>,
     pub(crate) lut4: Option<Box<crate::ops::lut4::LookupMatMul>>,
     pub(crate) packed_weight: Option<Box<crate::ops::packed::FusedWeight>>,
+    pub(crate) scatter_slot: Option<Box<TensorRef>>,
 }
 
 impl NodeDesc {
+    /// Shapes that can be computed from ready integers without a device eval.
+    pub(crate) fn host_shape_arithmetic(&self) -> bool {
+        matches!(self.domain.as_str(), "" | "ai.onnx")
+            && matches!(
+                self.op_type.as_str(),
+                "Gather" | "Concat" | "Add" | "Sub" | "Mul" | "Slice"
+            )
+            && self.inputs.iter().any(|input| input.shape_const)
+            && self.inputs.iter().all(|input| {
+                input.shape_const || input.constant || input.source == Src::Initializer
+            })
+            && matches!(self.outputs.as_slice(), [output]
+                if output.otype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64)
+    }
+
     /// Values actually consumed at runtime, including private fusion metadata.
     /// Certified grouped packed kernels cannot fall back to decoded weights.
     /// Other products retain ordinary inputs because their dense fallback is legal.
@@ -263,6 +279,9 @@ impl NodeDesc {
             if input.source != Src::Absent {
                 visit(input);
             }
+        }
+        if let Some(slot) = self.scatter_slot.as_deref() {
+            visit(slot);
         }
         if let Some(pattern) = &self.packed_weight {
             pattern.visit_dependencies(visit);
@@ -286,6 +305,9 @@ impl NodeDesc {
             if input.source != Src::Absent {
                 visit(input);
             }
+        }
+        if let Some(slot) = self.scatter_slot.as_deref_mut() {
+            visit(slot);
         }
         if let Some(pattern) = &mut self.packed_weight {
             pattern.visit_dependencies_mut(visit);
@@ -324,6 +346,7 @@ impl NodeDesc {
             qdq: None,
             lut4: None,
             packed_weight: None,
+            scatter_slot: None,
         }
     }
 }
@@ -610,6 +633,10 @@ pub struct Plan {
     pub general: CompiledSubgraph,
     /// Cold internal array schedule; never an ORT boundary or a second executor.
     pub(crate) regional: Option<crate::regional::Schedule>,
+    defer_scatter_validation: bool,
+    pub(crate) clamped_scatter_bounds: HashMap<usize, [TensorRef; 2]>,
+    widened_gemm_weights: HashMap<usize, TensorRef>,
+    pub(crate) binary_scatter_counts: HashSet<usize>,
 }
 
 impl Plan {
@@ -872,6 +899,16 @@ impl Plan {
                 })
         });
         let narrow_kv_inputs = narrow_shared_kv_inputs(&nodes);
+        let clamped_scatter_bounds = clamped_scatter_bounds(&nodes);
+        let binary_scatter_counts = binary_scatter_counts(&nodes);
+        let defer_scatter_validation = nodes.iter().all(|node| {
+            node.subgraphs.is_empty()
+                && (crate::registry::semantic_state(node) == crate::registry::SemanticState::Stateless
+                    // These handlers return explicit state outputs and do not mutate inputs.
+                    || (node.domain.is_empty()
+                        && matches!(node.op_type.as_str(), "LinearAttention" | "CausalConvWithState" | "Attention")))
+        });
+        let widened_gemm_weights = widened_gemm_weights(&nodes);
         Plan {
             nodes,
             cache: HashMap::new(),
@@ -891,8 +928,132 @@ impl Plan {
             prefill: CompiledSubgraph::new(CompiledConfig::prefill()),
             general: CompiledSubgraph::new(CompiledConfig::general()),
             regional: None,
+            defer_scatter_validation,
+            clamped_scatter_bounds,
+            widened_gemm_weights,
+            binary_scatter_counts,
         }
     }
+}
+
+fn widened_gemm_weights(nodes: &[NodeDesc]) -> HashMap<usize, TensorRef> {
+    let casts: HashMap<_, _> = nodes
+        .iter()
+        .filter_map(|node| {
+            if !node.domain.is_empty() || node.op_type != "Cast" {
+                return None;
+            }
+            let ([input], [output]) = (node.inputs.as_slice(), node.outputs.as_slice()) else {
+                return None;
+            };
+            (output.otype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT)
+                .then_some((output.name.as_str(), input))
+        })
+        .collect();
+    nodes
+        .iter()
+        .filter_map(|node| {
+            if !node.domain.is_empty() || node.op_type != "Gemm" {
+                return None;
+            }
+            let weight = node.inputs.get(1)?;
+            if weight.source != Src::Intermediate {
+                return None;
+            }
+            Some((node.node_id, (*casts.get(weight.name.as_str())?).clone()))
+        })
+        .collect()
+}
+
+// Recognize Min(Max(indices, lower), upper) over host scalar bounds.
+// The eager Scatter still checks their actual values against the destination
+// axis, but need not synchronize to read the array of clamped GPU indices.
+fn clamped_scatter_bounds(nodes: &[NodeDesc]) -> HashMap<usize, [TensorRef; 2]> {
+    let producers: HashMap<_, _> = nodes
+        .iter()
+        .flat_map(|node| {
+            node.outputs
+                .iter()
+                .map(move |out| (out.name.as_str(), node))
+        })
+        .collect();
+    let bound = |input: &TensorRef, op: &str| {
+        if input.source != Src::Intermediate {
+            return None;
+        }
+        let node = producers.get(input.name.as_str()).copied()?;
+        if !node.domain.is_empty() || node.op_type != op {
+            return None;
+        }
+        let [left, right] = node.inputs.as_slice() else {
+            return None;
+        };
+        if matches!(right.source, Src::Initializer | Src::CtxInput) {
+            Some((left.clone(), right.clone()))
+        } else if matches!(left.source, Src::Initializer | Src::CtxInput) {
+            Some((right.clone(), left.clone()))
+        } else {
+            None
+        }
+    };
+    nodes
+        .iter()
+        .filter_map(|node| {
+            if !node.domain.is_empty() || node.op_type != "ScatterElements" {
+                return None;
+            }
+            let (lower_clamp, upper) = bound(node.inputs.get(1)?, "Min")?;
+            let (_, lower) = bound(&lower_clamp, "Max")?;
+            Some((node.node_id, [lower, upper]))
+        })
+        .collect()
+}
+
+// A zero INT64 base and updates cast from BOOL only count contributors.
+fn binary_scatter_counts(nodes: &[NodeDesc]) -> HashSet<usize> {
+    let producers: HashMap<_, _> = nodes
+        .iter()
+        .flat_map(|node| {
+            node.outputs
+                .iter()
+                .map(move |out| (out.name.as_str(), (node, out)))
+        })
+        .collect();
+    let producer = |input: &TensorRef| {
+        if input.source != Src::Intermediate {
+            return None;
+        }
+        producers.get(input.name.as_str()).copied()
+    };
+    let int64 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+    let boolean = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL;
+    nodes
+        .iter()
+        .filter_map(|node| {
+            if !node.domain.is_empty()
+                || node.op_type != "ScatterElements"
+                || node.strings.get("reduction").map(String::as_str) != Some("add")
+            {
+                return None;
+            }
+            let (base, _) = producer(node.inputs.first()?)?;
+            let (cast, output) = producer(node.inputs.get(2)?)?;
+            if !base.domain.is_empty()
+                || base.op_type != "ConstantOfShape"
+                || !cast.domain.is_empty()
+                || cast.op_type != "Cast"
+                || output.otype != int64
+            {
+                return None;
+            }
+            let value = base.tensors.get("value")?;
+            let (_, updates) = producer(cast.inputs.first()?)?;
+            (value.dtype == int64
+                && value.single_element_bytes() == Some(&[0; 8])
+                && updates.otype == boolean)
+                .then_some(node.node_id)
+        })
+        .collect()
 }
 
 pub(crate) fn initializer_array(
@@ -1066,6 +1227,7 @@ pub struct TranslationContext<'a> {
     /// Evaluated MLX arrays that must be copied back into mutable ORT input buffers for
     /// side-effecting ops such as PagedAttention's in-place KV-cache update.
     input_writebacks: Vec<InputWriteback>,
+    scatter_validation: Option<Vec<(mlxsys::mlx_array, i64)>>,
     patched_alias_outputs: HashSet<String>,
     borrowed_runtime_inputs: bool,
     /// True while translating inside the GENERAL compiled-subgraph closure trace. In this mode the
@@ -1124,6 +1286,7 @@ impl<'a> TranslationContext<'a> {
             compiled_valid_past: 0,
             kv_deltas: HashMap::new(),
             input_writebacks: Vec::new(),
+            scatter_validation: None,
             patched_alias_outputs: HashSet::new(),
             borrowed_runtime_inputs: false,
             in_general_trace: false,
@@ -1150,7 +1313,7 @@ impl<'a> TranslationContext<'a> {
         result
     }
 
-    fn host_shape_ops_enabled(&self) -> bool {
+    pub(crate) fn host_shape_ops_enabled(&self) -> bool {
         !self.in_compiled_trace && !self.in_general_trace && !self.rope_dynamic
     }
 
@@ -1215,14 +1378,87 @@ impl<'a> TranslationContext<'a> {
                     );
             }
             if small {
+                if self.try_ready_shape_arithmetic(node)? {
+                    self.mark_fast("host_shape_arithmetic");
+                    return Ok(());
+                }
                 let result = self.with_shape_stream(|ctx| handler(ctx, node));
-                if result.is_ok() {
+                if result.is_ok() && self.path_mark.is_none() {
                     self.mark_fast("mlx_cpu_shape");
                 }
                 return result;
             }
         }
         handler(self, node)
+    }
+
+    fn try_ready_shape_arithmetic(&mut self, node: &NodeDesc) -> Result<bool, MlxError> {
+        if !node.host_shape_arithmetic() || node.op_type == "Slice" {
+            return Ok(false);
+        }
+        let mut inputs = Vec::with_capacity(node.inputs.len());
+        for input in &node.inputs {
+            let raw = self.resolve(input)?;
+            let Some(values) = self.ready_ints(raw) else {
+                return Ok(false);
+            };
+            inputs.push((self.shape_of(raw), values));
+        }
+        let axis = node.ints.get("axis").copied().unwrap_or(0);
+        let (shape, result) = match (node.op_type.as_str(), inputs.as_slice()) {
+            ("Gather", [(source_shape, source), (indices_shape, indices)])
+                if source_shape.len() == 1 && matches!(axis, 0 | -1) =>
+            {
+                let width = i64::from(source_shape[0]);
+                let result = indices
+                    .iter()
+                    .map(|&i| {
+                        let i = if i < 0 { i + width } else { i };
+                        usize::try_from(i).ok().and_then(|i| source.get(i)).copied()
+                    })
+                    .collect::<Option<Vec<_>>>();
+                let Some(result) = result else {
+                    return Ok(false);
+                };
+                (indices_shape.clone(), result)
+            }
+            ("Concat", _)
+                if matches!(axis, 0 | -1) && inputs.iter().all(|(shape, _)| shape.len() == 1) =>
+            {
+                let result: Vec<_> = inputs
+                    .iter()
+                    .flat_map(|(_, values)| values.iter().copied())
+                    .collect();
+                let Ok(count) = i32::try_from(result.len()) else {
+                    return Ok(false);
+                };
+                (vec![count], result)
+            }
+            (op @ ("Add" | "Sub" | "Mul"), [(lhs, a), (rhs, b)])
+                if lhs == rhs || lhs.is_empty() || rhs.is_empty() =>
+            {
+                let (shape, count) = if lhs.is_empty() {
+                    (rhs, b.len())
+                } else {
+                    (lhs, a.len())
+                };
+                let mut result = Vec::with_capacity(count);
+                for i in 0..count {
+                    let x = a[if lhs.is_empty() { 0 } else { i }];
+                    let y = b[if rhs.is_empty() { 0 } else { i }];
+                    result.push(match op {
+                        "Add" => x.wrapping_add(y),
+                        "Sub" => x.wrapping_sub(y),
+                        _ => x.wrapping_mul(y),
+                    });
+                }
+                (shape.clone(), result)
+            }
+            _ => return Ok(false),
+        };
+        let out = self.from_host_i64(&result, &shape);
+        self.bind(&node.outputs[0], out);
+        Ok(true)
     }
 
     /// Declare that the current node took its **fused MLX kernel** fast path (green/normal).
@@ -2849,6 +3085,41 @@ impl<'a> TranslationContext<'a> {
         Ok(r)
     }
 
+    pub(crate) fn widened_gemm_weight(&self, node_id: usize) -> Option<TensorRef> {
+        self.plan.widened_gemm_weights.get(&node_id).cloned()
+    }
+
+    pub(crate) fn defer_scatter_slot_check(
+        &mut self,
+        slot: mlxsys::mlx_array,
+        width: i64,
+    ) -> Result<bool, MlxError> {
+        if self.scatter_validation.is_none() {
+            return Ok(false);
+        }
+        let slot = self.astype(slot, mlxsys::mlx_dtype__MLX_INT64)?;
+        self.scatter_validation
+            .as_mut()
+            .unwrap()
+            .push((slot, width));
+        Ok(true)
+    }
+
+    pub(crate) fn scatter_counts_bools(&self, node_id: usize) -> bool {
+        self.plan.binary_scatter_counts.contains(&node_id)
+    }
+
+    pub(crate) fn scatter_has_nonnegative_clamp(&self, node_id: usize, width: i32) -> bool {
+        let Some([lower, upper]) = self.plan.clamped_scatter_bounds.get(&node_id) else {
+            return false;
+        };
+        let (Ok(lower), Ok(upper)) = (self.read_ints(lower), self.read_ints(upper)) else {
+            return false;
+        };
+        matches!((lower.as_slice(), upper.as_slice()),
+            ([lower], [upper]) if *lower >= 0 && lower <= upper && *upper < i64::from(width))
+    }
+
     /// Read an int64 vector honoring the ref's SOURCE. Constant initializers / subgraph boundary
     /// inputs are read from host bytes (cheap). A dynamic intermediate is materialized by a mid-graph
     /// eval — permitted inside a general trace ONLY when the ref is `shape_const` (no tracer
@@ -2865,19 +3136,41 @@ impl<'a> TranslationContext<'a> {
             );
         }
         let a = self.resolve(r)?;
+        let _readback = crate::trace::tracer().phase(if r.shape_const {
+            "shape_readback"
+        } else {
+            "data_readback"
+        });
         if r.shape_const && self.host_shape_ops_enabled() && self.size_of(a) <= 64 {
             return self.with_shape_stream(|ctx| ctx.read_ints_array(a));
         }
         self.read_ints_array(a)
     }
 
+    pub(crate) fn ready_ints(&self, a: mlxsys::mlx_array) -> Option<Vec<i64>> {
+        unsafe extern "C" {
+            fn onnxruntime_mlx_available_int64(a: mlxsys::mlx_array) -> *const i64;
+        }
+        let n = self.size_of(a);
+        if n == 0 {
+            return Some(Vec::new());
+        }
+        // The native query never waits for data. The owning array keeps the
+        // returned storage alive through the copy into Rust.
+        let ready = unsafe { onnxruntime_mlx_available_int64(a) };
+        (!ready.is_null()).then(|| unsafe { std::slice::from_raw_parts(ready, n) }.to_vec())
+    }
+
     fn read_ints_array(&mut self, a: mlxsys::mlx_array) -> Result<Vec<i64>, MlxError> {
-        let a = self.astype(a, mlxsys::mlx_dtype__MLX_INT64)?;
-        let a = self.contiguous_eval_const(a)?;
         let n = self.size_of(a);
         if n == 0 {
             return Ok(Vec::new());
         }
+        if let Some(values) = self.ready_ints(a) {
+            return Ok(values);
+        }
+        let a = self.astype(a, mlxsys::mlx_dtype__MLX_INT64)?;
+        let a = self.contiguous_eval_const(a)?;
         let p = unsafe { mlxsys::mlx_array_data_int64(a) };
         if p.is_null() {
             return Ok(Vec::new());
@@ -3031,6 +3324,67 @@ impl<'a> TranslationContext<'a> {
     #[inline]
     pub fn shared_kv(&self) -> bool {
         self.shared_kv
+    }
+
+    /// Register a single updated row without synchronizing to read live GPU
+    /// indices. Publication still checks the actual output/input address.
+    pub(crate) fn record_shared_scatter_row(
+        &mut self,
+        input: &TensorRef,
+        output: &OutRef,
+        slot: &TensorRef,
+        width: i64,
+    ) -> Result<(), MlxError> {
+        if !self.host_shape_ops_enabled()
+            || crate::device::enabled()
+            || !output.external
+            || input.source != Src::CtxInput
+            || !matches!(slot.source, Src::CtxInput | Src::Initializer)
+        {
+            return Ok(());
+        }
+        let Ok(indices) = self.read_ints(slot) else {
+            return Ok(());
+        };
+        if let [row] = indices.as_slice() {
+            if !(-width..width).contains(row) {
+                return Err(format!(
+                    "ScatterElements: index {row} outside [-{width}, {}] for output '{}'",
+                    width - 1, output.name
+                ));
+            }
+            self.record_kv_present(&output.name, row.rem_euclid(width), 1, input.ctx_index, 0);
+        }
+        Ok(())
+    }
+
+    /// A regional template cannot inspect the runtime binding addresses.
+    /// Restore the delta in the parent using the original graph ports.
+    pub(crate) fn record_region_scatter_row(&mut self, node: &NodeDesc) -> Result<(), MlxError> {
+        let (Some(slot), Some(input), Some(output)) = (
+            node.scatter_slot.as_deref(),
+            node.inputs.first(),
+            node.outputs.first(),
+        ) else {
+            return Ok(());
+        };
+        if input.source != Src::CtxInput
+            || !output.external
+            || !matches!(slot.source, Src::CtxInput | Src::Initializer)
+            || !matches!(node.ints.get("axis"), Some(2 | -2))
+            || !node.strings.get("reduction").is_none_or(|r| r == "none")
+        {
+            return Ok(());
+        }
+        let shape = self.tensor_shape(input)?;
+        if let [_, _, width, _] = shape.as_slice()
+            && *width > 0
+        {
+            // Recognition certifies that Expand repeats this one scalar across
+            // the indices. A partial slab still changes only this one row.
+            self.record_shared_scatter_row(input, output, slot, *width)?;
+        }
+        Ok(())
     }
 
     /// Register a shared-buffer KV `present` output for delta copy-out. `offset`/`count` are the new
@@ -3309,6 +3663,12 @@ impl<'a> TranslationContext<'a> {
     /// Translate every node, cast+collect boundary outputs, one `mlx_eval`, copy each output back
     /// across the ORT boundary. Faithful port of `ExecuteEager`.
     pub fn execute(&mut self) -> Result<(), MlxError> {
+        // Only functional eager execution can wait until the output boundary
+        // to reject a bad slot. The shader itself never accesses that slot.
+        self.scatter_validation = (self.plan.defer_scatter_validation
+            && !self.plan.native_attention_decode
+            && !self.plan.narrow_shared_kv)
+            .then(Vec::new);
         let nodes = std::mem::take(&mut self.plan.nodes);
         // Detach the schedule while its independent templates may trace. No
         // callback reaches this ParentPlan or borrows this TranslationContext.
@@ -3359,6 +3719,11 @@ impl<'a> TranslationContext<'a> {
             outs.append(writeback.array);
             writebacks.push((writeback.destination, index, writeback.copies));
         }
+        let checks = self.scatter_validation.take().unwrap_or_default();
+        let check_offset = outs.size();
+        for &(slot, _) in &checks {
+            outs.append(slot);
+        }
         // VectorArray owns references to every boundary root, whose lazy graphs keep their
         // dependencies alive. Per-node handles must not pin every intermediate allocation
         // after its final consumer has executed (notably large unpacked lookup matrices).
@@ -3368,8 +3733,10 @@ impl<'a> TranslationContext<'a> {
         self.frozen_views.clear();
         self.input_writebacks.clear();
         self.arena.clear();
-        let mut device_outputs =
-            !ext.is_empty() && writebacks.is_empty() && !self.borrowed_runtime_inputs;
+        let mut device_outputs = !ext.is_empty()
+            && writebacks.is_empty()
+            && checks.is_empty()
+            && !self.borrowed_runtime_inputs;
         if device_outputs {
             for (index, output) in ext.iter().enumerate() {
                 let array = outs.get(index);
@@ -3413,6 +3780,19 @@ impl<'a> TranslationContext<'a> {
             tr.record_phase("eval", t0.elapsed());
         }
         tr.sample_gpu_counters();
+        for (i, (_, width)) in checks.into_iter().enumerate() {
+            let array = outs.get(check_offset + i);
+            let value = self
+                .ready_ints(array.as_raw())
+                .and_then(|values| values.first().copied())
+                .ok_or("ScatterElements add: evaluated slot is unavailable")?;
+            if value < -width || value >= width {
+                return Err(format!(
+                    "ScatterElements add: index {value} outside [-{width}, {}]; supply an index within the selected data axis",
+                    width - 1,
+                ));
+            }
+        }
         for (index, o) in ext.iter().enumerate() {
             let a = outs.get(index);
             self.copy_out(o, a.as_raw())?;
@@ -3432,7 +3812,7 @@ impl<'a> TranslationContext<'a> {
                 }
             }
             if let Some(started) = started {
-                tr.record_copyout(true, bytes as u64, started.elapsed());
+                tr.record_copyout(None, true, bytes as u64, started.elapsed());
             }
         }
         Ok(())
@@ -3709,7 +4089,7 @@ pub(crate) fn copy_out_raw_delta(
             }
         }
         if let Some(t0) = t0 {
-            tr.record_copyout(was_delta, moved_bytes, t0.elapsed());
+            tr.record_copyout(Some(&o.name), was_delta, moved_bytes, t0.elapsed());
         }
     }
     Ok(())
@@ -3794,7 +4174,12 @@ fn copy_out_kv_prefix(
         }
         moved += outer * run;
         if let Some(t0) = t0 {
-            tr.record_copyout(d.alias_ptr == dst as usize, moved as u64, t0.elapsed());
+            tr.record_copyout(
+                Some(&o.name),
+                d.alias_ptr == dst as usize,
+                moved as u64,
+                t0.elapsed(),
+            );
         }
     }
     Ok(())
@@ -3929,6 +4314,130 @@ mod tests {
         second.init.as_mut().unwrap().data = data.as_ptr().cast();
         second.init.as_mut().unwrap().owned = Some(data);
         assert_ne!(first.cache_key(), second.cache_key());
+    }
+
+    #[test]
+    fn ready_shape_gather_keeps_negative_indices_and_rejects_live_data() {
+        let stream = mlx::Stream::new_default_gpu();
+        let mut plan = Plan::new(vec![]);
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        let mut gather = node("Gather", &["shape", "indices"], "result");
+        gather.inputs[0].shape_const = true;
+        gather.inputs[1].shape_const = true;
+        gather.outputs[0].otype =
+            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+        let shape = ctx.from_host_i64(&[2, 5, 9], &[3]);
+        let indices = ctx.from_host_i64(&[-1, 0], &[2]);
+        ctx.env.insert("shape".into(), shape);
+        ctx.env.insert("indices".into(), indices);
+
+        assert!(ctx.try_ready_shape_arithmetic(&gather).unwrap());
+        assert_eq!(
+            ctx.ready_ints(ctx.env_get("result").unwrap()).unwrap(),
+            [9, 2]
+        );
+        gather.inputs[1].shape_const = false;
+        assert!(!ctx.try_ready_shape_arithmetic(&gather).unwrap());
+    }
+
+    #[test]
+    fn integer_readback_keeps_logical_order_for_strided_views() {
+        let stream = mlx::Stream::new_default_gpu();
+        let mut plan = Plan::new(vec![]);
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        let input = ctx.from_host_i64(&[1, 2, 3, 4], &[2, 2]);
+        assert_eq!(ctx.read_ints_array(input).unwrap(), [1, 2, 3, 4]);
+        let view = ctx.transpose(input, &[1, 0]).unwrap();
+        assert_eq!(ctx.read_ints_array(view).unwrap(), [1, 3, 2, 4]);
+    }
+
+    #[test]
+    fn deferred_scatter_validates_original_value_and_can_retry() {
+        let stream = mlx::Stream::new_default_gpu();
+        let mut plan = Plan::new(vec![]);
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        let slot = ctx.scalar_i64(i64::from(u32::MAX) + 1);
+        assert!(!ctx.defer_scatter_slot_check(slot, 4).unwrap());
+        ctx.scatter_validation = Some(Vec::new());
+        assert!(ctx.defer_scatter_slot_check(slot, 4).unwrap());
+        assert!(
+            ctx.finish_boundary(&[])
+                .unwrap_err()
+                .contains("index 4294967296 outside")
+        );
+
+        ctx.scatter_validation = Some(Vec::new());
+        let slot = ctx.scalar_i64(-4);
+        assert!(ctx.defer_scatter_slot_check(slot, 4).unwrap());
+        ctx.finish_boundary(&[]).unwrap();
+    }
+
+    #[test]
+    fn binary_scatter_requires_zero_base_and_boolean_updates() {
+        let int64 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+        let mut base = node("ConstantOfShape", &["shape"], "data");
+        base.tensors.insert(
+            "value".into(),
+            ConstTensor {
+                data: vec![0; 8],
+                shape: vec![1],
+                dtype: int64,
+                count: 1,
+            },
+        );
+        let mut mask = node("And", &["left", "right"], "mask");
+        mask.outputs[0].otype = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL;
+        let mut cast = node("Cast", &["mask"], "updates");
+        cast.outputs[0].otype = int64;
+        let mut scatter = node("ScatterElements", &["data", "indices", "updates"], "counts");
+        scatter.node_id = 9;
+        scatter.strings.insert("reduction".into(), "add".into());
+        let mut nodes = [base, mask, cast, scatter];
+        assert!(binary_scatter_counts(&nodes).contains(&9));
+        nodes[0].tensors.get_mut("value").unwrap().data[0] = 1;
+        assert!(binary_scatter_counts(&nodes).is_empty());
+        nodes[0].tensors.get_mut("value").unwrap().data[0] = 0;
+        nodes[1].outputs[0].otype = int64;
+        assert!(binary_scatter_counts(&nodes).is_empty());
+    }
+
+    #[test]
+    fn scatter_bound_proof_requires_two_host_clamps() {
+        let mut lower = node("Max", &["indices", "low"], "lowered");
+        let mut upper = node("Min", &["high", "lowered"], "bounded");
+        let mut scatter = node(
+            "ScatterElements",
+            &["target", "bounded", "updates"],
+            "result",
+        );
+        scatter.node_id = 384;
+        lower.inputs[1] = ctx_input("low", 2);
+        lower.inputs[1].constant = true;
+        upper.inputs[0] = ctx_input("high", 3);
+        upper.inputs[0].constant = true;
+        let proof = clamped_scatter_bounds(&[lower.clone(), upper.clone(), scatter.clone()]);
+        let bounds = proof.get(&384).unwrap();
+        assert_eq!(bounds.each_ref().map(|value| value.ctx_index), [2, 3]);
+        upper.inputs[0] = input("high");
+        assert!(clamped_scatter_bounds(&[lower, upper, scatter]).is_empty());
     }
 
     fn input(name: &str) -> TensorRef {

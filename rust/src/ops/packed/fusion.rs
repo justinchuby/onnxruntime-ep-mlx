@@ -327,15 +327,17 @@ struct DeviceRouteProof {
 }
 impl DeviceRouteProof {
     fn decode_rows(&self, shape: &[i32], experts: i32) -> Option<i32> {
+        self.bounded_rows(shape, experts, fused::SMALL_GROUP_ROWS)
+    }
+
+    fn bounded_rows(&self, shape: &[i32], experts: i32, maximum: i32) -> Option<i32> {
         let rows = self
             .proof
             .rows_per_index(shape, usize::try_from(experts).ok()?)
             .ok()?
             .get();
         let rows = i32::try_from(rows).ok()?;
-        (1..=fused::SMALL_GROUP_ROWS)
-            .contains(&rows)
-            .then_some(rows)
+        (1..=maximum).contains(&rows).then_some(rows)
     }
 }
 fn device_route_proof(input: &TensorRef, routing: &RoutingGraph) -> Option<DeviceRouteProof> {
@@ -1015,6 +1017,60 @@ impl FusedWeight {
             return Ok(None);
         }
         let x = ctx.contiguous(inputs[0])?;
+        if routing.is_none()
+            && m == 1
+            && dtype == mlx::mlx_dtype__MLX_FLOAT32
+            && self.format == PackedFormat::Q8_0
+            && k % 32 == 0
+            && self.qmm_layout(k, n, trans_b) == Some(true)
+            && let Some(threads) = (n / 2 + n % 2).checked_mul(128)
+        {
+            let result = gpu::Kernel {
+                name: c"mlx_packed_q8_block_matvec",
+                source: include_str!("q8_block_matvec.metal"),
+                header: "",
+                templates: &[("BLOCKS", k / 32), ("N", n)],
+                shape,
+                dtype,
+                grid: [threads, 1, 1],
+                group: [128, 1, 1],
+            }
+            .run(ctx, &[("x", x), ("w", inputs[1])])?;
+            #[cfg(test)]
+            fused::record_test_kernel_kind(KernelKind::Matvec);
+            ctx.mark_fast("mlx_packed_q8_block_matvec");
+            return Ok(Some(result));
+        }
+        if let Some(routes) = routing
+            && (m == 1 || routes.has_proven_device_indices())
+            && let Some(route_count) = m
+                .checked_mul(routes.selections)
+                .filter(|&count| count <= 65535)
+            && dtype == mlx::mlx_dtype__MLX_FLOAT32
+            && self.format == PackedFormat::Q4K
+            && k % 256 == 0
+            && self.grouped_rows_are_packed(k, n, trans_b)
+            && let Some(threads) = (n / 2 + n % 2).checked_mul(32)
+        {
+            let result = gpu::Kernel {
+                name: c"mlx_packed_q4k_indexed_matvec",
+                source: include_str!("q4k_indexed_matvec.metal"),
+                header: "",
+                templates: &[("BLOCKS", k / 256), ("N", n), ("S", routes.selections)],
+                shape,
+                dtype,
+                grid: [threads, route_count, 1],
+                group: [32, 1, 1],
+            }
+            .run(
+                ctx,
+                &[("x", x), ("w", inputs[1]), ("indices", routes.indices)],
+            )?;
+            #[cfg(test)]
+            fused::record_test_kernel_kind(KernelKind::Matvec);
+            ctx.mark_fast("mlx_packed_q4k_indexed_matvec");
+            return Ok(Some(result));
+        }
         if routing.is_none() && m > 4 {
             if let Some(transpose) = self.qmm_layout(k, n, trans_b)
                 && let Some(y) = super::qmm::execute(
@@ -1028,9 +1084,11 @@ impl FusedWeight {
             {
                 return ctx.reshape(y, shape).map(Some);
             }
-            // Dense tiled prefill lost to native GEMM in A/B measurements. Retain
-            // the original GPU path until an equally accurate fused route wins.
-            return Ok(None);
+            // Narrow outputs do not fill a Metal tile. For wider projections,
+            // decode only the working tile to avoid materializing the weight.
+            if n < 32 {
+                return Ok(None);
+            }
         }
         let one = ctx.scalar_f32(1.0);
         let zero = ctx.scalar_i32(0);
@@ -1144,6 +1202,22 @@ inline float mlx_weight_w(W w, S, Z, uint expert, uint k, uint col) {{
                 .sum();
         }
         i == 1
+    }
+
+    fn grouped_rows_are_packed(&self, k: i32, n: i32, trans_b: bool) -> bool {
+        if self.shape.len() != 3 {
+            return false;
+        }
+        match self.permutations.as_slice() {
+            [] => trans_b,
+            [permutation] if permutation.dimensions == self.shape => {
+                let strides = &permutation.source_strides;
+                strides[0] == k as usize * n as usize
+                    && strides[1 + usize::from(trans_b)] == 1
+                    && strides[2 - usize::from(trans_b)] == k as usize
+            }
+            _ => false,
+        }
     }
 
     fn qmm_layout(&self, k: i32, n: i32, trans_b: bool) -> Option<bool> {
@@ -1303,10 +1377,23 @@ fn product(
     } else {
         None
     };
+    // Indexed Q4_K GEMV consumes certified GPU routes directly. Bound its
+    // prefill rows so large prompts retain the per-expert tiled path.
+    let indexed_prefill = grouped
+        && m <= 256
+        && dtype == mlx::mlx_dtype__MLX_FLOAT32
+        && pattern.format == PackedFormat::Q4K
+        && k % 256 == 0
+        && pattern.grouped_rows_are_packed(k, n, trans_b);
     let device_route = if grouped && pattern.k_contiguous(k, n, trans_b) && gpu::is_gpu(ctx)? {
         if let Some(proof) = &pattern.device_routes {
             let scores = ctx.resolve(&proof.scores)?;
-            proof.decode_rows(&ctx.shape_of(scores), pattern.shape[0])
+            let shape = ctx.shape_of(scores);
+            if indexed_prefill {
+                proof.bounded_rows(&shape, pattern.shape[0], 32)
+            } else {
+                proof.decode_rows(&shape, pattern.shape[0])
+            }
         } else {
             None
         }
@@ -1330,7 +1417,9 @@ fn product(
             bias.map(|b| wide(&ctx.shape_of(b))).as_deref(),
             None,
         )?;
-        if fused::device_decode_geometry(m, shape[1], n, true) {
+        if fused::device_decode_geometry(m, shape[1], n, true)
+            && (!indexed_prefill || m.checked_mul(shape[1]).is_some_and(|rows| rows <= 65535))
+        {
             Some(Routing::proven_device(
                 ctx.contiguous(indices)?,
                 shape[1],
@@ -2561,6 +2650,124 @@ mod certification_tests {
     #[test]
     fn device_routed_large_original_topk_rows_preserve_tiled_fallback_on_gpu() {
         device_routed_topk_case(5, true, false, false);
+    }
+
+    #[test]
+    fn packed_decode_block_matvecs_match_full_dequantization_on_gpu() {
+        use crate::mlx::{Array, Stream, VectorArray};
+        crate::mlx::install_error_handler();
+        let stream = Stream::new_default_gpu();
+        let mut plan = crate::engine::Plan::new(Vec::new());
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        let dtype = mlx::mlx_dtype__MLX_FLOAT32;
+        let (n, k) = (5, 512);
+        for (format, groups) in [(PackedFormat::Q8_0, 1), (PackedFormat::Q4K, 2)] {
+            let (block, bytes) = format.geometry();
+            let mut packed = Vec::new();
+            let mut decoded = Vec::new();
+            for index in 0..(groups * n * k) as usize / block {
+                let mut tile: Vec<_> = (0..bytes).map(|i| (index * 17 + i * 53) as u8).collect();
+                tile[..2].copy_from_slice(&[0, 0x2c]);
+                if groups > 1 {
+                    tile[2..4].copy_from_slice(&[0, 0x28]);
+                }
+                packed.extend_from_slice(&tile);
+                decoded.extend(super::super::decode::block(format, &tile));
+            }
+            let (rows, experts, selections) = if groups == 1 {
+                (1, vec![0], 1)
+            } else {
+                (
+                    32,
+                    (0..64).map(|slot| (slot + slot / 2 + 1) % 2).collect(),
+                    2,
+                )
+            };
+            let input: Vec<f32> = (0..rows * k).map(|i| (i % 17 - 8) as f32 / 8.0).collect();
+            let x = ctx.keep(Array::from_data(input.as_ptr().cast(), &[rows, k], dtype));
+            let w = ctx.keep(Array::from_data(
+                packed.as_ptr().cast(),
+                &[packed.len() as i32],
+                mlx::mlx_dtype__MLX_UINT8,
+            ));
+            let routing = (groups > 1).then(|| {
+                let indices = ctx.keep(Array::from_data(
+                    experts.as_ptr().cast(),
+                    &[rows, selections],
+                    mlx::mlx_dtype__MLX_INT32,
+                ));
+                Routing::proven_device(indices, selections, rows)
+            });
+            let mut decode = node("DequantizePacked", &["packed"], "decoded");
+            decode.strings.insert(
+                "format".into(),
+                if groups == 1 {
+                    "gguf:q8_0".into()
+                } else {
+                    "gguf:q4_k".into()
+                },
+            );
+            decode.int_arrays.insert(
+                "shape".into(),
+                if groups == 1 {
+                    vec![i64::from(n), i64::from(k)]
+                } else {
+                    vec![i64::from(groups), i64::from(n), i64::from(k)]
+                },
+            );
+            let pattern = FusedWeight {
+                format,
+                decode,
+                permutations: Vec::new(),
+                shape: if groups == 1 {
+                    vec![n, k]
+                } else {
+                    vec![groups, n, k]
+                },
+                device_routes: None,
+            };
+            let shape = [rows, selections, n];
+            let y = pattern
+                .matrix(
+                    &mut ctx,
+                    [x, w],
+                    [rows, k, n],
+                    &shape,
+                    true,
+                    routing.as_ref(),
+                )
+                .unwrap()
+                .unwrap();
+            let mut arrays = VectorArray::new();
+            arrays.append(y);
+            crate::mlx::eval(&arrays).unwrap();
+            let actual = unsafe {
+                std::slice::from_raw_parts(
+                    mlx::mlx_array_data_float32(y),
+                    (rows * selections * n) as usize,
+                )
+            };
+            for (route, &expert) in experts.iter().enumerate() {
+                let row = route / selections as usize;
+                for column in 0..n as usize {
+                    let weights = (expert as usize * n as usize + column) * k as usize;
+                    let want: f32 = (0..k as usize)
+                        .map(|i| input[row * k as usize + i] * decoded[weights + i])
+                        .sum();
+                    let got = actual[route * n as usize + column];
+                    assert!(
+                        (got - want).abs() <= 0.003,
+                        "{format:?} {route} {column}: {got} vs {want}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

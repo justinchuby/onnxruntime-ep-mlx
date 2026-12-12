@@ -540,17 +540,21 @@ fn topk_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
     };
     let sorted_indices =
         ctx.emit(|res, s| unsafe { mlx::mlx_argsort_axis(res, sort_input, axis, s) })?;
-    let selector = ctx.emit(|res, s| unsafe {
-        mlx::mlx_arange(res, 0.0, k as f64, 1.0, mlx::mlx_dtype__MLX_INT32, s)
-    })?;
-    let top_indices =
-        ctx.emit(|res, s| unsafe { mlx::mlx_take_axis(res, sorted_indices, selector, axis, s) })?;
+    let top_indices = if ctx.shapeless_compile() {
+        // MLX's shapeless compiler cannot infer general Slice output shapes.
+        let selector = ctx.emit(|res, s| unsafe {
+            mlx::mlx_arange(res, 0.0, k as f64, 1.0, mlx::mlx_dtype__MLX_INT32, s)
+        })?;
+        ctx.emit(|res, s| unsafe { mlx::mlx_take_axis(res, sorted_indices, selector, axis, s) })?
+    } else {
+        let mut end = shape;
+        end[axis as usize] = k;
+        ctx.slice(sorted_indices, &vec![0; end.len()], &end)?
+    };
     let values =
         ctx.emit(|res, s| unsafe { mlx::mlx_take_along_axis(res, x, top_indices, axis, s) })?;
-    let cvalues = ctx.contiguous(values)?;
-    let cindices = ctx.contiguous(top_indices)?;
-    ctx.bind(&n.outputs[0], cvalues);
-    let idx64 = ctx.astype(cindices, mlx::mlx_dtype__MLX_INT64)?;
+    ctx.bind(&n.outputs[0], values);
+    let idx64 = ctx.astype(top_indices, mlx::mlx_dtype__MLX_INT64)?;
     ctx.bind(&n.outputs[1], idx64);
     Ok(())
 }
@@ -1255,6 +1259,30 @@ mod schema_contract_tests {
         assert!(scan_axis(0, 0, "LogCumSumExp").is_err());
         assert!(scan_axis(i64::MIN, 2, "LogCumSumExp").is_err());
         assert!(scan_axis(2, 2, "LogCumSumExp").is_err());
+    }
+
+    #[test]
+    fn topk_prefix_slice_preserves_non_last_axis_ties() {
+        let stream = Stream::new_default_gpu();
+        let mut plan = Plan::new(vec![]);
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        bind_float(&mut ctx, "x", &[3, 2], &[5., 1., 5., 9., 3., 7.]);
+        let mut topk = node("TopK", &["x"], 9);
+        topk.ints.insert("axis".into(), 0);
+        topk.ints.insert("k".into(), 2);
+        topk.outputs.push(output("indices"));
+        topk_op(&mut ctx, &topk).unwrap();
+        assert_output(&mut ctx, "y", &[2, 2], &[5., 9., 5., 7.]);
+        assert_eq!(
+            ctx.read_ints_eval(&reference("indices")).unwrap(),
+            [0, 1, 1, 2],
+        );
     }
 
     #[test]

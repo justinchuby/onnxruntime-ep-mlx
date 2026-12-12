@@ -447,7 +447,72 @@ fn scatter_elements_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(),
         ctx.bind(&n.outputs[0], result);
         return Ok(());
     }
-    if reduction == "add" && dtype == mlx::mlx_dtype__MLX_INT64 {
+    if matches!(reduction, "none" | "add")
+        && extent == shape
+        && index_shape[axis as usize] == 1
+        && shape[axis as usize] > 0
+        && let Ok(count) = i32::try_from(ctx.size_of(data))
+        && matches!(
+            dtype,
+            mlx::mlx_dtype__MLX_FLOAT16
+                | mlx::mlx_dtype__MLX_FLOAT32
+                | mlx::mlx_dtype__MLX_BFLOAT16
+        )
+        && !ctx.shapeless_compile()
+        && let Some(slot_ref) = n.scatter_slot.as_deref()
+        && crate::mlx::metal::is_gpu(ctx)?
+    {
+        let slot = ctx.resolve(slot_ref)?;
+        if ctx.size_of(slot) == 1 {
+            let width = shape[axis as usize];
+            if reduction == "add" && !ctx.defer_scatter_slot_check(slot, i64::from(width))? {
+                // Validate the original full-width scalar before normalization.
+                // Every expanded index has this same value.
+                let indices = ctx.read_ints_eval(slot_ref)?;
+                let bound = i64::from(width);
+                if !matches!(indices.as_slice(), [v] if *v >= -bound && *v < bound) {
+                    return Err(format!(
+                        "ScatterElements add: index outside [-{bound}, {}]; supply an index within the selected data axis",
+                        bound - 1
+                    ));
+                }
+            }
+            if reduction == "none" && rank == 4 && axis == 2 {
+                ctx.record_shared_scatter_row(
+                    &n.inputs[0],
+                    &n.outputs[0],
+                    slot_ref,
+                    i64::from(width),
+                )?;
+            }
+            let inner = gathernd_extent_product(&shape[axis as usize + 1..])?;
+            let input = ctx.contiguous(data)?;
+            let updates = ctx.contiguous(updates)?;
+            let output = crate::mlx::metal::Kernel {
+                name: c"mlx_scatter_single_slot",
+                source: include_str!("scatter_single_slot.metal"),
+                header: "",
+                templates: &[
+                    ("WIDTH", width),
+                    ("INNER", inner),
+                    ("ADD", i32::from(reduction == "add")),
+                ],
+                shape: &shape,
+                dtype,
+                grid: [count, 1, 1],
+                group: [256, 1, 1],
+            }
+            .run(
+                ctx,
+                &[("source", input), ("updates", updates), ("slot", slot)],
+            )?;
+            ctx.mark_fast("mlx_scatter_single_slot");
+            ctx.bind(&n.outputs[0], output);
+            return Ok(());
+        }
+    }
+    let binary_counts = dtype == mlx::mlx_dtype__MLX_INT64 && ctx.scatter_counts_bools(n.node_id);
+    if reduction == "add" && dtype == mlx::mlx_dtype__MLX_INT64 && !binary_counts {
         check_i64_scatter_axis_updates(i64::from(index_shape[axis as usize]))?;
     }
     if reduction == "add"
@@ -461,7 +526,12 @@ fn scatter_elements_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(),
     {
         return Err("ScatterElements add requires FLOAT/FLOAT16/BFLOAT16 or INT64 data; select a supported type or another execution provider".into());
     }
-    if reduction == "add" || reduction == "mean" {
+    let nonnegative_clamp = (reduction == "add" || reduction == "mean")
+        && ctx.scatter_has_nonnegative_clamp(n.node_id, shape[axis as usize]);
+    if nonnegative_clamp {
+        ctx.mark_fast("mlx_scatter_host_clamp");
+    }
+    if (reduction == "add" || reduction == "mean") && !nonnegative_clamp {
         // Validate original INT64 values before normalize_indices narrows to
         // INT32. The eager compile policy repeats this check on every Run.
         let values = ctx.read_ints_eval(&n.inputs[1])?;
@@ -509,9 +579,22 @@ fn scatter_elements_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(),
     } else {
         data
     };
-    let idx = normalize_indices(ctx, indices, shape[axis as usize])?;
+    let idx = if nonnegative_clamp {
+        ctx.astype(indices, mlx::mlx_dtype__MLX_INT32)?
+    } else {
+        normalize_indices(ctx, indices, shape[axis as usize])?
+    };
     let result = if reduction == "add" {
-        if dtype == mlx::mlx_dtype__MLX_INT64 {
+        if binary_counts {
+            // Per destination there can be at most index_shape[axis] ones.
+            // MLX tensor extents are i32, so the count fits UINT32 exactly.
+            let counts = ctx.astype(source, mlx::mlx_dtype__MLX_UINT32)?;
+            let updates = ctx.astype(updates, mlx::mlx_dtype__MLX_UINT32)?;
+            let counts = ctx.emit(|res, stream| unsafe {
+                mlx::mlx_scatter_add_axis(res, counts, idx, updates, axis, stream)
+            })?;
+            ctx.astype(counts, dtype)?
+        } else if dtype == mlx::mlx_dtype__MLX_INT64 {
             scatter_i64_add(ctx, source, idx, updates, axis)?
         } else {
             ctx.emit(|res, stream| unsafe {
@@ -1457,6 +1540,24 @@ fn slice_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> 
             stop[ax] = shape[ax];
             reverse_axes.push((ax, s, e, step));
         }
+    }
+    if rank == 1
+        && shape[0] <= 64
+        && reverse_axes.is_empty()
+        && ctx.host_shape_ops_enabled()
+        && n.host_shape_arithmetic()
+        && let Some(values) = ctx.ready_ints(data)
+    {
+        // Reuse the validated ONNX bounds. Keep shape vectors ready for the
+        // next reshape or allocation without scheduling an MLX evaluation.
+        let sliced: Vec<_> = (start[0]..stop[0])
+            .step_by(stride[0] as usize)
+            .map(|index| values[index as usize])
+            .collect();
+        let result = ctx.from_host_i64(&sliced, &[sliced.len() as i32]);
+        ctx.bind(&n.outputs[0], result);
+        ctx.mark_fast("host_shape_arithmetic");
+        return Ok(());
     }
     let mut r = ctx.emit(|res, s| unsafe {
         mlx::mlx_slice(
@@ -4956,6 +5057,55 @@ mod tests {
 mod schema_contract_tests {
     use super::*;
     use crate::ops::test_helpers::*;
+
+    #[test]
+    fn scatter_single_slot_updates_rows_and_validates_bounds_on_metal() {
+        let stream = Stream::new_default_gpu();
+        let mut plan = Plan::new(vec![]);
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        bind_float(
+            &mut ctx,
+            "data",
+            &[2, 2, 2],
+            &[1., 2., 3., 4., 5., 6., 7., 8.],
+        );
+        bind_float(&mut ctx, "updates", &[2, 1, 2], &[9., 10., 11., 12.]);
+        bind_indices(&mut ctx, &[2, 1, 2], &[-1; 4], false);
+        let slot = ctx.from_host_i64(&[-1], &[1]);
+        ctx.bind(&output("slot"), slot);
+        let mut scatter = node("ScatterElements", &["data", "indices", "updates"], 29);
+        scatter.ints.insert("axis".into(), 1);
+        scatter.scatter_slot = Some(Box::new(reference("slot")));
+        scatter_elements_op(&mut ctx, &scatter).unwrap();
+        assert_output(
+            &mut ctx,
+            "y",
+            &[2, 2, 2],
+            &[1., 2., 9., 10., 5., 6., 11., 12.],
+        );
+
+        scatter.strings.insert("reduction".into(), "add".into());
+        scatter_elements_op(&mut ctx, &scatter).unwrap();
+        assert_output(
+            &mut ctx,
+            "y",
+            &[2, 2, 2],
+            &[1., 2., 12., 14., 5., 6., 18., 20.],
+        );
+        let invalid = ctx.from_host_i64(&[i64::from(u32::MAX) + 1], &[1]);
+        ctx.bind(&output("slot"), invalid);
+        assert!(
+            scatter_elements_op(&mut ctx, &scatter)
+                .unwrap_err()
+                .contains("index outside")
+        );
+    }
 
     #[test]
     fn version29_gather_and_scatter_mean_live_indices() {

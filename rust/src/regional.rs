@@ -20,9 +20,8 @@ pub(crate) struct Schedule {
     regions: Vec<Region>,
 }
 
-/// Diagnostic structural cost gate, read once while constructing each schedule.
-/// Counts ONNX nodes, including views/constants: this is an explicit A/B knob,
-/// not an estimate of GPU work or a model-specific performance promise.
+/// Minimum ONNX node count for capturing a region. The environment can
+/// override the graph policy for benchmark comparisons.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RegionPolicy {
     minimum_nodes: usize,
@@ -38,10 +37,17 @@ impl RegionPolicy {
             .ok_or_else(|| "ONNXRUNTIME_EP_MLX_MIN_REGION_NODES must be an integer in 1..=4096; unset it to retain the default policy".to_string())?;
         Ok(Self { minimum_nodes })
     }
-    fn from_environment() -> Result<Self, String> {
+    fn for_graph(nodes: &[NodeDesc]) -> Result<Self, String> {
+        let has_packed_experts = nodes
+            .iter()
+            .any(|node| node.op_type == "GroupedMatMul" && node.packed_weight.is_some());
         match std::env::var("ONNXRUNTIME_EP_MLX_MIN_REGION_NODES") {
             Ok(value) => Self::parse_minimum(&value),
-            Err(std::env::VarError::NotPresent) => Ok(Self::default()),
+            Err(std::env::VarError::NotPresent) => Ok(Self {
+                // Tiny closures in routed packed graphs can split shape
+                // metadata chains and introduce redundant evaluation.
+                minimum_nodes: if has_packed_experts { 3 } else { 1 },
+            }),
             Err(error) => Err(format!(
                 "ONNXRUNTIME_EP_MLX_MIN_REGION_NODES is not valid UTF-8: {error}; unset it before constructing the plan"
             )),
@@ -305,6 +311,12 @@ fn numeric_attribute_admission(node: &NodeDesc) -> Result<(), &'static str> {
 // Vec payloads, and nested bodies can contain arbitrarily large literals.
 // They remain eager boundaries; genuine InitData owners use Arc instead.
 fn structurally_eligible(node: &NodeDesc, gpu_lazy: bool) -> bool {
+    // Capturing these nodes would require evaluating MLX to use their
+    // results as shape parameters at the next region boundary.
+    if node.host_shape_arithmetic() {
+        return false;
+    }
+
     node.subgraphs.is_empty()
         && node.tensors.is_empty()
         && (!opaque_inputs(node) || packed_capture_candidate(node))
@@ -418,7 +430,7 @@ impl Schedule {
     }
 
     pub(crate) fn build(nodes: &[NodeDesc]) -> Option<Self> {
-        let policy = match RegionPolicy::from_environment() {
+        let policy = match RegionPolicy::for_graph(nodes) {
             Ok(policy) => policy,
             Err(error) => {
                 log::warn!("MLX regional capture disabled: {error}");
@@ -594,7 +606,11 @@ impl Schedule {
         for (id, region) in self.regions.iter_mut().enumerate() {
             parent.translate_nodes(&nodes[cursor..region.schema.range.start])?;
             let original = &nodes[region.schema.range.clone()];
-            if !region.apply(parent, original, id, nodes.as_ptr() as usize)? {
+            if region.apply(parent, original, id, nodes.as_ptr() as usize)? {
+                for node in original {
+                    parent.record_region_scatter_row(node)?;
+                }
+            } else {
                 parent.translate_nodes(original)?;
             }
             cursor = region.schema.range.end;

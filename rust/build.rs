@@ -87,7 +87,8 @@ fn main() {
             panic!("cannot read scoped MLX allocator header {}: {error}; run scripts/setup_mlx.sh and select its complete prefix", allocator_header.display())
         });
         assert!(
-            allocator_api.contains("class MLX_API ScopedAllocator"),
+            allocator_api.contains("class MLX_API ScopedAllocator")
+                && allocator_api.contains("command_buffer_limits() const"),
             "NXRT_RESOURCE_INCLUDE_DIR requires the patched MLX scoped allocator; run scripts/setup_mlx.sh and use its MLX_PREFIX rather than an unpatched system MLX"
         );
         println!("cargo:rerun-if-changed={}", allocator_header.display());
@@ -155,11 +156,13 @@ fn main() {
     // EP-local MLX C++ primitives (src/*.cpp). They link against the same libmlx.
     println!("cargo:rerun-if-changed=src/exact_qgemv.cpp");
     println!("cargo:rerun-if-changed=src/decode_attention.cpp");
+    println!("cargo:rerun-if-changed=src/array_read.cpp");
     cc::Build::new()
         .cpp(true)
         .std("c++20")
         .file("src/exact_qgemv.cpp")
         .file("src/decode_attention.cpp")
+        .file("src/array_read.cpp")
         .include(format!("{mlx}/include"))
         .include(format!("{mlxc}/include"))
         .warnings(false)

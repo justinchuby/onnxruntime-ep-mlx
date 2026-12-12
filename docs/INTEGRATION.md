@@ -90,6 +90,11 @@ concatenation and MLX SDPA.
 
 ## Compilation and precision
 
+When nxrt admits a scoped Metal arena of at least 2 GiB, MLX uses command
+buffers targeting up to 256 operations and 256 MiB of referenced buffers.
+Smaller arenas use the device defaults. Explicit MLX command-buffer limits
+continue to override the corresponding value.
+
 Supported ONNX regions become MLX graphs with reusable compiled closures;
 unsupported regions remain on ORT CPU. Dynamic shapes use shape-keyed
 compilation where required. Eligible autoregressive decode uses shapeless
